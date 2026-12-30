@@ -6,9 +6,9 @@
 #include <WebServer.h>
 #include <Preferences.h>
 
-// 切り分け用マクロ: 0 = SSCMA begin/invoke を呼ばず 0x62 endTransmission(true) のみ計測
+// SSCMA 初期化・推論プローブ制御: 1 = Seeed_Arduino_SSCMA 使用, 0 = 0x62 endTransmission(true) のみ
 #ifndef ENABLE_SSCMA_PROBE
-#define ENABLE_SSCMA_PROBE 0
+#define ENABLE_SSCMA_PROBE 1
 #endif
 
 #if ENABLE_SSCMA_PROBE && __has_include(<Seeed_Arduino_SSCMA.h>)
@@ -58,6 +58,8 @@ constexpr const char* OTA_HOSTNAME = "esp32s3-ota";
 constexpr unsigned long WIFI_RETRY_INTERVAL_MS = 10000UL;
 constexpr unsigned long I2C_RECOVERY_COOLDOWN_MS = 5000UL;
 constexpr uint8_t I2C_FAIL_THRESHOLD = 5;
+constexpr unsigned long SSCMA_BEGIN_COOLDOWN_MS = 10000UL;
+constexpr uint8_t SSCMA_RETRY_OK_STREAK = 3;
 
 constexpr size_t LOG_RING_SIZE = 64;
 constexpr const char* PREF_NAMESPACE = "ota_cfg";
@@ -77,6 +79,7 @@ unsigned long recoveryCount = 0;
 unsigned long frameSeq = 0;
 unsigned long consecutiveOkCount = 0;
 uint8_t consecutiveI2cFailures = 0;
+uint8_t consecutiveI2cOkForSscma = 0;
 uint8_t lastI2cErr = 0;
 bool lastProbeOk = false;
 bool ledState = false;
@@ -85,12 +88,20 @@ bool scan0x28 = false;
 bool scan0x62 = false;
 bool scan0x79 = false;
 
+unsigned long sscmaBeginAttempts = 0;
+bool sscmaLastResult = false;
+int sscmaLastErr = 0;
+String sscmaStage = USE_SSCMA_LIBRARY ? "not_started" : "disabled";
+unsigned long sscmaLastAttemptMs = 0;
+
 String logRing[LOG_RING_SIZE];
 size_t logHead = 0;
 size_t logCount = 0;
 
 #if USE_SSCMA_LIBRARY
 SSCMA AI;
+bool sscmaInitialized = false;
+#else
 bool sscmaInitialized = false;
 #endif
 
@@ -236,6 +247,7 @@ void sendUdpJson(const String& json) {
 String buildStatusJson() {
   unsigned long uptimeMs = millis();
   unsigned long sinceRecoveryMs = (recoveryCount > 0) ? (uptimeMs - lastI2cRecoveryMs) : 0;
+  bool sscmaActive = (USE_SSCMA_LIBRARY && sscmaInitialized);
 
   String json = "{";
   json += "\"ip\":\"" + WiFi.localIP().toString() + "\"";
@@ -248,10 +260,14 @@ String buildStatusJson() {
   json += ",\"last_i2c_err\":" + String(lastI2cErr);
   json += ",\"last_ok\":" + String(lastProbeOk ? "true" : "false");
   json += ",\"ok_streak\":" + String(consecutiveOkCount);
-  json += ",\"sscma\":" + String(USE_SSCMA_LIBRARY ? "true" : "false");
-#if USE_SSCMA_LIBRARY
+  json += ",\"sscma\":" + String(sscmaActive ? "true" : "false");
+  json += ",\"sscma_compiled\":" + String(USE_SSCMA_LIBRARY ? "true" : "false");
   json += ",\"sscma_init\":" + String(sscmaInitialized ? "true" : "false");
-#endif
+  json += ",\"sscma_begin_attempts\":" + String(sscmaBeginAttempts);
+  json += ",\"sscma_last_result\":" + String(sscmaLastResult ? "true" : "false");
+  json += ",\"sscma_last_err\":" + String(sscmaLastErr);
+  json += ",\"sscma_stage\":\"" + sscmaStage + "\"";
+  json += ",\"sscma_last_attempt_ms\":" + String(sscmaLastAttemptMs);
   json += ",\"recovery_cnt\":" + String(recoveryCount);
   json += ",\"since_recovery_ms\":" + String(sinceRecoveryMs);
   json += ",\"uptime_ms\":" + String(uptimeMs);
@@ -460,6 +476,39 @@ void setupOTA() {
   ArduinoOTA.begin();
 }
 
+bool tryInitSscma(bool bypassCooldown = false) {
+#if USE_SSCMA_LIBRARY
+  unsigned long now = millis();
+  if (!bypassCooldown && sscmaBeginAttempts > 0 && (now - sscmaLastAttemptMs < SSCMA_BEGIN_COOLDOWN_MS)) {
+    return false;
+  }
+
+  sscmaBeginAttempts++;
+  sscmaLastAttemptMs = now;
+  sscmaStage = "begin";
+
+  bool res = AI.begin(&Wire);
+  Wire.setClock(I2C_CLOCK_HZ);
+  Wire.setTimeOut(I2C_TIMEOUT_MS);
+
+  sscmaInitialized = res;
+  sscmaLastResult = res;
+  if (res) {
+    sscmaLastErr = 0;
+    sscmaStage = "ready";
+  } else {
+    sscmaLastErr = -1;
+    sscmaStage = "begin_failed";
+  }
+  return res;
+#else
+  sscmaStage = "disabled";
+  sscmaLastResult = false;
+  sscmaLastErr = -2;
+  return false;
+#endif
+}
+
 void setup() {
   Serial.begin(115200);
   pinMode(LED_PIN, OUTPUT);
@@ -476,18 +525,21 @@ void setup() {
 
 #if USE_SSCMA_LIBRARY
   if (visionReady) {
-    sscmaInitialized = AI.begin(&Wire);
-    Wire.setClock(I2C_CLOCK_HZ);
-    Wire.setTimeOut(I2C_TIMEOUT_MS);
+    tryInitSscma(true);
+  } else {
+    sscmaStage = "waiting_0x62";
   }
 #endif
 
+  bool sscmaActive = (USE_SSCMA_LIBRARY && sscmaInitialized);
   String bootJson = String("{\"type\":\"boot\",\"ip\":\"") + WiFi.localIP().toString() +
                     "\",\"target_ip\":\"" + udpTargetIp.toString() +
                     "\",\"target_port\":" + String(udpTargetPort) +
                     ",\"poll_ms\":" + String(pollIntervalMs) +
                     ",\"i2c_0x62\":" + (visionReady ? "true" : "false") +
-                    ",\"sscma\":" + (USE_SSCMA_LIBRARY ? "true" : "false") + "}";
+                    ",\"sscma\":" + (sscmaActive ? "true" : "false") +
+                    ",\"sscma_stage\":\"" + sscmaStage + "\"" +
+                    ",\"sscma_last_err\":" + String(sscmaLastErr) + "}";
   sendUdpJson(bootJson);
 }
 
@@ -534,20 +586,37 @@ void loop() {
     size_t keypointsCount = 0;
 
     if (i2cErr == 0) {
-      if (!sscmaInitialized) {
-        sscmaInitialized = AI.begin(&Wire);
-        Wire.setClock(I2C_CLOCK_HZ);
-        Wire.setTimeOut(I2C_TIMEOUT_MS);
+      if (consecutiveI2cOkForSscma < 255) {
+        consecutiveI2cOkForSscma++;
       }
-      if (sscmaInitialized && AI.invoke(1, false, false) == CMD_OK) {
+      if (!sscmaInitialized && consecutiveI2cOkForSscma >= SSCMA_RETRY_OK_STREAK) {
+        tryInitSscma(false);
+      }
+
+      if (sscmaInitialized) {
+        int invokeRet = AI.invoke(1, false, false);
+        if (invokeRet == CMD_OK) {
+          ok = true;
+          sscmaLastResult = true;
+          sscmaLastErr = 0;
+          sscmaStage = "invoke_ok";
+          boxesCount = AI.boxes().size();
+          classesCount = AI.classes().size();
+          keypointsCount = AI.keypoints().size();
+        } else {
+          ok = false;
+          sscmaLastResult = false;
+          sscmaLastErr = invokeRet;
+          sscmaStage = "invoke_err";
+        }
+      } else {
+        // I2C 0x62 は応答しているため、SSCMA 初期化待ち中は I2C 疎通 OK とみなす
         ok = true;
-        boxesCount = AI.boxes().size();
-        classesCount = AI.classes().size();
-        keypointsCount = AI.keypoints().size();
       }
+    } else {
+      consecutiveI2cOkForSscma = 0;
     }
 #else
-    // 切り分けモード: endTransmission(true) のみで 0x62 の応答を確認
     ok = (i2cErr == 0);
 #endif
 
@@ -562,6 +631,7 @@ void loop() {
         recoverI2cBus();
         recovered = true;
         consecutiveI2cFailures = 0;
+        consecutiveI2cOkForSscma = 0;
       }
       visionReady = false;
     } else {
@@ -572,6 +642,7 @@ void loop() {
 
     unsigned long uptimeMs = millis();
     unsigned long sinceRecoveryMs = (recoveryCount > 0) ? (uptimeMs - lastI2cRecoveryMs) : 0;
+    bool sscmaActive = (USE_SSCMA_LIBRARY && sscmaInitialized);
 
     String json = "{\"type\":\"vision_probe\",\"seq\":" + String(frameSeq) +
                   ",\"i2c_err\":" + String(i2cErr) +
@@ -579,20 +650,23 @@ void loop() {
                   ",\"ok_streak\":" + String(consecutiveOkCount) +
                   ",\"addr\":\"0x62\"" +
                   ",\"i2c_0x62\":" + (scan0x62 ? "true" : "false") +
+                  ",\"sscma\":" + (sscmaActive ? "true" : "false") +
+                  ",\"sscma_stage\":\"" + sscmaStage + "\"" +
+                  ",\"sscma_last_err\":" + String(sscmaLastErr);
+
 #if USE_SSCMA_LIBRARY
-                  ",\"sscma\":true" +
-                  ",\"sscma_init\":" + (sscmaInitialized ? "true" : "false") +
-                  ",\"boxes\":" + String(boxesCount) +
-                  ",\"classes\":" + String(classesCount) +
-                  ",\"keypoints\":" + String(keypointsCount) +
-#else
-                  ",\"sscma\":false" +
+    if (sscmaActive) {
+      json += ",\"boxes\":" + String(boxesCount) +
+              ",\"classes\":" + String(classesCount) +
+              ",\"keypoints\":" + String(keypointsCount);
+    }
 #endif
-                  ",\"recovered\":" + (recovered ? "true" : "false") +
-                  ",\"recovery_cnt\":" + String(recoveryCount) +
-                  ",\"since_recovery_ms\":" + String(sinceRecoveryMs) +
-                  ",\"uptime_ms\":" + String(uptimeMs) +
-                  ",\"led\":" + (ledState ? "1" : "0");
+
+    json += ",\"recovered\":" + String(recovered ? "true" : "false") +
+            ",\"recovery_cnt\":" + String(recoveryCount) +
+            ",\"since_recovery_ms\":" + String(sinceRecoveryMs) +
+            ",\"uptime_ms\":" + String(uptimeMs) +
+            ",\"led\":" + (ledState ? "1" : "0");
 
     if (ENABLE_FULL_I2C_SCAN) {
       json += String(",\"scan\":{\"0x28\":") + (scan0x28 ? "true" : "false") +
