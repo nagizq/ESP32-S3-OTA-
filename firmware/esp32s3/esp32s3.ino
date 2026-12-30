@@ -7,11 +7,12 @@
 #include <Preferences.h>
 
 // SSCMA 初期化・推論プローブ制御: 1 = Seeed_Arduino_SSCMA 使用, 0 = 0x62 endTransmission(true) のみ
+// ※ arduino-cli のライブラリ自動検出は __has_include() 内を検出できないため直接 #include する
 #ifndef ENABLE_SSCMA_PROBE
 #define ENABLE_SSCMA_PROBE 1
 #endif
 
-#if ENABLE_SSCMA_PROBE && __has_include(<Seeed_Arduino_SSCMA.h>)
+#if ENABLE_SSCMA_PROBE
 #define USE_SSCMA_LIBRARY 1
 #include <Seeed_Arduino_SSCMA.h>
 #else

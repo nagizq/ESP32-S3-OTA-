@@ -30,12 +30,7 @@ jobs:
         run: |
           arduino-cli config set library.enable_unsafe_install true
           arduino-cli lib install "ArduinoJson"
-          if ! arduino-cli lib install --git-url https://github.com/Seeed-Studio/Seeed_Arduino_SSCMA.git; then
-            echo "::warning::Failed to install Seeed_Arduino_SSCMA via git-url; trying Library Manager..."
-            if ! arduino-cli lib install "Seeed_Arduino_SSCMA"; then
-              echo "::warning::Seeed_Arduino_SSCMA unavailable; building with raw I2C fallback (#else branch)."
-            fi
-          fi
+          arduino-cli lib install --git-url https://github.com/Seeed-Studio/Seeed_Arduino_SSCMA.git
           arduino-cli lib list
 
       - name: Compile ESP32-S3 sketch with --export-binaries
@@ -50,12 +45,14 @@ jobs:
 
           if [ -n "${EXTRA_FLAGS}" ]; then
             arduino-cli compile \
+              -v \
               --fqbn esp32:esp32:esp32s3 \
               --export-binaries \
               --build-property "compiler.cpp.extra_flags=${EXTRA_FLAGS}" \
               firmware/esp32s3
           else
             arduino-cli compile \
+              -v \
               --fqbn esp32:esp32:esp32s3 \
               --export-binaries \
               firmware/esp32s3
