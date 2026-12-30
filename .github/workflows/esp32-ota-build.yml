@@ -1,0 +1,57 @@
+name: ESP32-S3 OTA Build
+
+on:
+  push:
+    branches:
+      - main
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Configure ESP32 board manager and install esp32 core
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+
+      - name: Compile ESP32-S3 sketch with --export-binaries
+        env:
+          WIFI_SSID: ${{ secrets.WIFI_SSID }}
+          WIFI_PASS: ${{ secrets.WIFI_PASS }}
+        run: |
+          EXTRA_FLAGS=""
+          if [ -n "${WIFI_SSID}" ] && [ -n "${WIFI_PASS}" ]; then
+            EXTRA_FLAGS="-DWIFI_SSID=\"${WIFI_SSID}\" -DWIFI_PASS=\"${WIFI_PASS}\""
+          fi
+
+          if [ -n "${EXTRA_FLAGS}" ]; then
+            arduino-cli compile \
+              --fqbn esp32:esp32:esp32s3 \
+              --export-binaries \
+              --build-property "compiler.cpp.extra_flags=${EXTRA_FLAGS}" \
+              firmware/esp32s3
+          else
+            arduino-cli compile \
+              --fqbn esp32:esp32:esp32s3 \
+              --export-binaries \
+              firmware/esp32s3
+          fi
+
+      - name: Upload .bin artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32s3-ota-bin
+          path: firmware/esp32s3/build/**/*.bin
+          if-no-files-found: error
