@@ -4,20 +4,6 @@
 #include <ArduinoOTA.h>
 #include <Wire.h>
 
-// ============================================================================
-// Wi-Fi 認証情報の設定（ビルド時マクロ / 別ヘッダでの分離に対応）
-//
-// 1. 別ヘッダで分離する場合:
-//    このスケッチと同じディレクトリに `wifi_secrets.h` を作成し、以下を定義してください
-//    （`wifi_secrets.h` は .gitignore に追加してリポジトリにコミットしないことを推奨します）:
-//      #pragma once
-//      #define WIFI_SSID "your-ssid"
-//      #define WIFI_PASS "your-password"
-//
-// 2. ビルド時マクロで注入する場合（CI / GitHub Actions 等）:
-//    arduino-cli compile の --build-property で以下のように渡すことができます:
-//      --build-property 'compiler.cpp.extra_flags=-DWIFI_SSID="your-ssid" -DWIFI_PASS="your-password"'
-// ============================================================================
 #if __has_include("wifi_secrets.h")
 #include "wifi_secrets.h"
 #endif
@@ -30,142 +16,141 @@
 #define WIFI_PASS "YOUR_WIFI_PASSWORD"
 #endif
 
-// ============================================================================
-// ハードウェア / ネットワーク設定
-// ============================================================================
 constexpr int I2C_SDA_PIN = 8;
 constexpr int I2C_SCL_PIN = 9;
+constexpr uint8_t VISION_I2C_ADDR = 0x62;
 
 #ifdef LED_BUILTIN
 constexpr int LED_PIN = LED_BUILTIN;
 #else
-constexpr int LED_PIN = 48; // ESP32-S3 ボードに合わせて必要に応じて変更してください
+constexpr int LED_PIN = 48;
 #endif
-
-constexpr unsigned long BLINK_INTERVAL_MS = 10000UL; // 10秒間隔
 
 const IPAddress UDP_TARGET_IP(192, 168, 11, 9);
 constexpr uint16_t UDP_TARGET_PORT = 39540;
 constexpr const char* OTA_HOSTNAME = "esp32s3-ota";
 
-WiFiUDP udp;
-unsigned long lastBlinkMs = 0;
-bool ledState = false;
+constexpr unsigned long POLL_INTERVAL_MS = 200UL;
+constexpr unsigned long WIFI_RETRY_INTERVAL_MS = 10000UL;
 
-void sendUdpMessage(const String& msg) {
+WiFiUDP udp;
+unsigned long lastPollMs = 0;
+unsigned long lastWifiRetryMs = 0;
+unsigned long frameSeq = 0;
+bool ledState = false;
+bool visionReady = false;
+
+bool probeAddress(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+
+bool waitForVisionReady(unsigned long timeoutMs = 8000UL) {
+  unsigned long start = millis();
+  while (millis() - start < timeoutMs) {
+    if (probeAddress(VISION_I2C_ADDR)) {
+      delay(150);
+      if (probeAddress(VISION_I2C_ADDR)) {
+        return true;
+      }
+    }
+    ArduinoOTA.handle();
+    delay(200);
+  }
+  return false;
+}
+
+// SSCMA I2C 読み出しの差し替えポイント（まずはステータス/生バイト確認を返す形）
+bool readVisionRaw(uint8_t* outBuf, size_t len, size_t& outRead) {
+  outRead = 0;
+  if (!probeAddress(VISION_I2C_ADDR)) {
+    return false;
+  }
+  size_t got = Wire.requestFrom(VISION_I2C_ADDR, static_cast<uint8_t>(len));
+  while (Wire.available() && outRead < len) {
+    outBuf[outRead++] = static_cast<uint8_t>(Wire.read());
+  }
+  return got > 0;
+}
+
+void sendUdpJson(const String& json) {
   if (WiFi.status() != WL_CONNECTED) {
     return;
   }
   udp.beginPacket(UDP_TARGET_IP, UDP_TARGET_PORT);
-  udp.print(msg);
+  udp.print(json);
   udp.endPacket();
-}
-
-String scanI2C() {
-  String result = "I2C scan (SDA=GPIO" + String(I2C_SDA_PIN) + ", SCL=GPIO" + String(I2C_SCL_PIN) + "): ";
-  int foundCount = 0;
-
-  for (uint8_t address = 1; address < 127; address++) {
-    Wire.beginTransmission(address);
-    uint8_t error = Wire.endTransmission();
-
-    if (error == 0) {
-      if (foundCount > 0) {
-        result += ", ";
-      }
-      result += "0x";
-      if (address < 16) {
-        result += "0";
-      }
-      result += String(address, HEX);
-      foundCount++;
-    }
-  }
-
-  if (foundCount == 0) {
-    result += "no devices found";
-  }
-
-  Serial.println(result);
-  return result;
 }
 
 void setupWiFi() {
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
 
-  Serial.print("Connecting to Wi-Fi");
-  unsigned long startAttempt = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 15000UL) {
-    delay(500);
-    Serial.print(".");
-  }
-  Serial.println();
-
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("Wi-Fi connected. IP: ");
-    Serial.println(WiFi.localIP());
-  } else {
-    Serial.println("Wi-Fi connection timeout. Continuing without network...");
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 15000UL) {
+    delay(300);
   }
 }
 
 void setupOTA() {
   ArduinoOTA.setHostname(OTA_HOSTNAME);
-
-  ArduinoOTA
-    .onStart([]() {
-      String type = (ArduinoOTA.getCommand() == U_FLASH) ? "sketch" : "filesystem";
-      Serial.println("OTA Start updating " + type);
-    })
-    .onEnd([]() {
-      Serial.println("\nOTA End");
-    })
-    .onProgress([](unsigned int progress, unsigned int total) {
-      Serial.printf("OTA Progress: %u%%\r", (progress / (total / 100)));
-    })
-    .onError([](ota_error_t error) {
-      Serial.printf("OTA Error[%u]: ", error);
-      if (error == OTA_AUTH_ERROR) Serial.println("Auth Failed");
-      else if (error == OTA_BEGIN_ERROR) Serial.println("Begin Failed");
-      else if (error == OTA_CONNECT_ERROR) Serial.println("Connect Failed");
-      else if (error == OTA_RECEIVE_ERROR) Serial.println("Receive Failed");
-      else if (error == OTA_END_ERROR) Serial.println("End Failed");
-    });
-
   ArduinoOTA.begin();
-  Serial.println("ArduinoOTA ready");
 }
 
 void setup() {
   Serial.begin(115200);
-  delay(500);
-
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
 
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
-  String i2cSummary = scanI2C();
+  Wire.setClock(100000);
 
   setupWiFi();
   setupOTA();
 
-  sendUdpMessage("[BOOT] " + i2cSummary);
-  lastBlinkMs = millis();
+  visionReady = waitForVisionReady(8000UL);
+
+  String bootJson = String("{\"type\":\"boot\",\"ip\":\"") + WiFi.localIP().toString() +
+                    "\",\"i2c_0x62\":" + (visionReady ? "true" : "false") + "}";
+  sendUdpJson(bootJson);
 }
 
 void loop() {
   ArduinoOTA.handle();
 
-  unsigned long now = millis();
-  if (now - lastBlinkMs >= BLINK_INTERVAL_MS) {
-    lastBlinkMs = now;
-    ledState = !ledState;
-    digitalWrite(LED_PIN, ledState ? HIGH : LOW);
+  if (WiFi.status() != WL_CONNECTED) {
+    unsigned long now = millis();
+    if (now - lastWifiRetryMs >= WIFI_RETRY_INTERVAL_MS) {
+      lastWifiRetryMs = now;
+      WiFi.disconnect();
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+    }
+  }
 
-    String i2cSummary = scanI2C();
-    String payload = "[HEARTBEAT] LED=" + String(ledState ? "ON" : "OFF") + " | " + i2cSummary;
-    Serial.println(payload);
-    sendUdpMessage(payload);
+  unsigned long now = millis();
+  if (now - lastPollMs >= POLL_INTERVAL_MS) {
+    lastPollMs = now;
+    frameSeq++;
+
+    if (frameSeq % 50 == 0) {
+      ledState = !ledState;
+      digitalWrite(LED_PIN, ledState ? HIGH : LOW);
+    }
+
+    uint8_t buf[32] = {0};
+    size_t readLen = 0;
+    bool ok = readVisionRaw(buf, sizeof(buf), readLen);
+    if (!ok) {
+      visionReady = probeAddress(VISION_I2C_ADDR);
+    } else {
+      visionReady = true;
+    }
+
+    String json = "{\"type\":\"vision_probe\",\"seq\":" + String(frameSeq) +
+                  ",\"ok\":" + (ok ? "true" : "false") +
+                  ",\"addr\":\"0x62\",\"bytes\":" + String(readLen) +
+                  ",\"led\":" + (ledState ? "1" : "0") + "}";
+    sendUdpJson(json);
   }
 }
