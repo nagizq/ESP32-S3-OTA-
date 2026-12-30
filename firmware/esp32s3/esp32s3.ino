@@ -39,10 +39,23 @@ unsigned long lastWifiRetryMs = 0;
 unsigned long frameSeq = 0;
 bool ledState = false;
 bool visionReady = false;
+bool scan0x28 = false;
+bool scan0x62 = false;
+bool scan0x79 = false;
+
+uint8_t probeError(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission();
+}
 
 bool probeAddress(uint8_t addr) {
-  Wire.beginTransmission(addr);
-  return Wire.endTransmission() == 0;
+  return probeError(addr) == 0;
+}
+
+void updateI2cScan() {
+  scan0x28 = probeAddress(0x28);
+  scan0x62 = probeAddress(0x62);
+  scan0x79 = probeAddress(0x79);
 }
 
 bool waitForVisionReady(unsigned long timeoutMs = 8000UL) {
@@ -110,6 +123,7 @@ void setup() {
   setupOTA();
 
   visionReady = waitForVisionReady(8000UL);
+  updateI2cScan();
 
   String bootJson = String("{\"type\":\"boot\",\"ip\":\"") + WiFi.localIP().toString() +
                     "\",\"i2c_0x62\":" + (visionReady ? "true" : "false") + "}";
@@ -138,19 +152,28 @@ void loop() {
       digitalWrite(LED_PIN, ledState ? HIGH : LOW);
     }
 
+    uint8_t i2cErr = probeError(VISION_I2C_ADDR);
+    scan0x62 = (i2cErr == 0);
+    scan0x28 = probeAddress(0x28);
+    scan0x79 = probeAddress(0x79);
+
     uint8_t buf[32] = {0};
     size_t readLen = 0;
     bool ok = readVisionRaw(buf, sizeof(buf), readLen);
     if (!ok) {
-      visionReady = probeAddress(VISION_I2C_ADDR);
+      visionReady = (i2cErr == 0);
     } else {
       visionReady = true;
     }
 
     String json = "{\"type\":\"vision_probe\",\"seq\":" + String(frameSeq) +
+                  ",\"i2c_err\":" + String(i2cErr) +
                   ",\"ok\":" + (ok ? "true" : "false") +
                   ",\"addr\":\"0x62\",\"bytes\":" + String(readLen) +
-                  ",\"led\":" + (ledState ? "1" : "0") + "}";
+                  ",\"led\":" + (ledState ? "1" : "0") +
+                  ",\"scan\":{\"0x28\":" + (scan0x28 ? "true" : "false") +
+                  ",\"0x62\":" + (scan0x62 ? "true" : "false") +
+                  ",\"0x79\":" + (scan0x79 ? "true" : "false") + "}}";
     sendUdpJson(json);
   }
 }
