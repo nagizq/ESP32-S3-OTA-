@@ -3,6 +3,8 @@
 #include <WiFiUdp.h>
 #include <ArduinoOTA.h>
 #include <Wire.h>
+#include <WebServer.h>
+#include <Preferences.h>
 
 // 切り分け用マクロ: 0 = SSCMA begin/invoke を呼ばず 0x62 endTransmission(true) のみ計測
 #ifndef ENABLE_SSCMA_PROBE
@@ -46,16 +48,28 @@ constexpr int LED_PIN = LED_BUILTIN;
 constexpr int LED_PIN = 48;
 #endif
 
-const IPAddress UDP_TARGET_IP(192, 168, 11, 9);
-constexpr uint16_t UDP_TARGET_PORT = 39540;
-constexpr const char* OTA_HOSTNAME = "esp32s3-ota";
+constexpr const char* DEFAULT_TARGET_IP = "192.168.11.9";
+constexpr uint16_t DEFAULT_TARGET_PORT = 39540;
+constexpr unsigned long DEFAULT_POLL_MS = 1000UL;
+constexpr unsigned long MIN_POLL_MS = 100UL;
+constexpr unsigned long MAX_POLL_MS = 60000UL;
 
-constexpr unsigned long POLL_INTERVAL_MS = 1000UL;
+constexpr const char* OTA_HOSTNAME = "esp32s3-ota";
 constexpr unsigned long WIFI_RETRY_INTERVAL_MS = 10000UL;
 constexpr unsigned long I2C_RECOVERY_COOLDOWN_MS = 5000UL;
 constexpr uint8_t I2C_FAIL_THRESHOLD = 5;
 
+constexpr size_t LOG_RING_SIZE = 64;
+constexpr const char* PREF_NAMESPACE = "ota_cfg";
+
 WiFiUDP udp;
+WebServer server(80);
+Preferences prefs;
+
+IPAddress udpTargetIp(192, 168, 11, 9);
+uint16_t udpTargetPort = DEFAULT_TARGET_PORT;
+unsigned long pollIntervalMs = DEFAULT_POLL_MS;
+
 unsigned long lastPollMs = 0;
 unsigned long lastWifiRetryMs = 0;
 unsigned long lastI2cRecoveryMs = 0;
@@ -63,16 +77,57 @@ unsigned long recoveryCount = 0;
 unsigned long frameSeq = 0;
 unsigned long consecutiveOkCount = 0;
 uint8_t consecutiveI2cFailures = 0;
+uint8_t lastI2cErr = 0;
+bool lastProbeOk = false;
 bool ledState = false;
 bool visionReady = false;
 bool scan0x28 = false;
 bool scan0x62 = false;
 bool scan0x79 = false;
 
+String logRing[LOG_RING_SIZE];
+size_t logHead = 0;
+size_t logCount = 0;
+
 #if USE_SSCMA_LIBRARY
 SSCMA AI;
 bool sscmaInitialized = false;
 #endif
+
+void pushLog(const String& entry) {
+  logRing[logHead] = entry;
+  logHead = (logHead + 1) % LOG_RING_SIZE;
+  if (logCount < LOG_RING_SIZE) {
+    logCount++;
+  }
+}
+
+void loadConfig() {
+  prefs.begin(PREF_NAMESPACE, true);
+  String ipStr = prefs.getString("target_ip", DEFAULT_TARGET_IP);
+  uint16_t port = prefs.getUShort("target_port", DEFAULT_TARGET_PORT);
+  unsigned long poll = prefs.getULong("poll_ms", DEFAULT_POLL_MS);
+  prefs.end();
+
+  IPAddress parsed;
+  if (parsed.fromString(ipStr)) {
+    udpTargetIp = parsed;
+  } else {
+    udpTargetIp.fromString(DEFAULT_TARGET_IP);
+  }
+  udpTargetPort = (port >= 1) ? port : DEFAULT_TARGET_PORT;
+  if (poll < MIN_POLL_MS) poll = MIN_POLL_MS;
+  if (poll > MAX_POLL_MS) poll = MAX_POLL_MS;
+  pollIntervalMs = poll;
+}
+
+void saveConfig() {
+  prefs.begin(PREF_NAMESPACE, false);
+  prefs.putString("target_ip", udpTargetIp.toString());
+  prefs.putUShort("target_port", udpTargetPort);
+  prefs.putULong("poll_ms", pollIntervalMs);
+  prefs.end();
+}
 
 uint8_t probeError(uint8_t addr) {
   Wire.beginTransmission(addr);
@@ -169,12 +224,224 @@ bool readVisionRaw(uint8_t* outBuf, size_t len, size_t& outRead) {
 }
 
 void sendUdpJson(const String& json) {
+  pushLog(json);
   if (WiFi.status() != WL_CONNECTED) {
     return;
   }
-  udp.beginPacket(UDP_TARGET_IP, UDP_TARGET_PORT);
+  udp.beginPacket(udpTargetIp, udpTargetPort);
   udp.print(json);
   udp.endPacket();
+}
+
+String buildStatusJson() {
+  unsigned long uptimeMs = millis();
+  unsigned long sinceRecoveryMs = (recoveryCount > 0) ? (uptimeMs - lastI2cRecoveryMs) : 0;
+
+  String json = "{";
+  json += "\"ip\":\"" + WiFi.localIP().toString() + "\"";
+  json += ",\"ota_hostname\":\"" + String(OTA_HOSTNAME) + "\"";
+  json += ",\"target_ip\":\"" + udpTargetIp.toString() + "\"";
+  json += ",\"target_port\":" + String(udpTargetPort);
+  json += ",\"poll_ms\":" + String(pollIntervalMs);
+  json += ",\"seq\":" + String(frameSeq);
+  json += ",\"i2c_0x62\":" + String(scan0x62 ? "true" : "false");
+  json += ",\"last_i2c_err\":" + String(lastI2cErr);
+  json += ",\"last_ok\":" + String(lastProbeOk ? "true" : "false");
+  json += ",\"ok_streak\":" + String(consecutiveOkCount);
+  json += ",\"sscma\":" + String(USE_SSCMA_LIBRARY ? "true" : "false");
+#if USE_SSCMA_LIBRARY
+  json += ",\"sscma_init\":" + String(sscmaInitialized ? "true" : "false");
+#endif
+  json += ",\"recovery_cnt\":" + String(recoveryCount);
+  json += ",\"since_recovery_ms\":" + String(sinceRecoveryMs);
+  json += ",\"uptime_ms\":" + String(uptimeMs);
+  json += ",\"log_count\":" + String(logCount);
+  json += "}";
+  return json;
+}
+
+void handleRoot() {
+  static const char HTML_PAGE[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ESP32-S3 OTA &amp; I2C Monitor</title>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;max-width:860px;margin:24px auto;padding:0 16px;background:#0f172a;color:#e2e8f0}
+  h1{font-size:1.3rem;margin-bottom:12px}
+  h2{font-size:1.05rem;margin:0 0 10px;color:#93c5fd}
+  .card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px;margin-bottom:16px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
+  label{display:block;font-size:.85rem;color:#94a3b8;margin-bottom:4px}
+  input{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#f8fafc}
+  button{margin-top:12px;padding:8px 16px;border:none;border-radius:6px;background:#3b82f6;color:#fff;font-weight:600;cursor:pointer}
+  button:hover{background:#2563eb}
+  .msg{margin-left:10px;font-size:.85rem;color:#4ade80}
+  pre{background:#020617;border:1px solid #334155;border-radius:8px;padding:12px;overflow:auto;max-height:380px;font-size:.8rem;line-height:1.45}
+  .links{font-size:.85rem;margin-bottom:12px}
+  .links a{color:#60a5fa;margin-right:12px}
+</style>
+</head>
+<body>
+<h1>ESP32-S3 OTA &amp; I2C Telemetry</h1>
+<div class="links">
+  <a href="/api/status" target="_blank">/api/status</a>
+  <a href="/api/logs" target="_blank">/api/logs</a>
+</div>
+
+<div class="card">
+  <h2>UDP / ポーリング設定</h2>
+  <form id="cfgForm">
+    <div class="grid">
+      <div><label for="target_ip">宛先 IP (target_ip)</label><input id="target_ip" name="target_ip" required></div>
+      <div><label for="target_port">UDP ポート (target_port)</label><input id="target_port" name="target_port" type="number" min="1" max="65535" required></div>
+      <div><label for="poll_ms">ポーリング間隔 ms (poll_ms)</label><input id="poll_ms" name="poll_ms" type="number" min="100" max="60000" required></div>
+    </div>
+    <button type="submit">保存して即時反映</button><span id="saveMsg" class="msg"></span>
+  </form>
+</div>
+
+<div class="card">
+  <h2>ステータス</h2>
+  <pre id="statusBox">loading...</pre>
+</div>
+
+<div class="card">
+  <h2>直近ログ（最大64件・新しい順）</h2>
+  <pre id="logsBox">loading...</pre>
+</div>
+
+<script>
+async function loadStatus(fillForm) {
+  const r = await fetch('/api/status');
+  const d = await r.json();
+  document.getElementById('statusBox').textContent = JSON.stringify(d, null, 2);
+  if (fillForm) {
+    document.getElementById('target_ip').value = d.target_ip;
+    document.getElementById('target_port').value = d.target_port;
+    document.getElementById('poll_ms').value = d.poll_ms;
+  }
+}
+async function loadLogs() {
+  const r = await fetch('/api/logs');
+  const d = await r.json();
+  const lines = (d.logs || []).slice().reverse().map(x => JSON.stringify(x));
+  document.getElementById('logsBox').textContent = lines.join('\n') || '(empty)';
+}
+document.getElementById('cfgForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const body = new URLSearchParams(new FormData(e.target));
+  const msg = document.getElementById('saveMsg');
+  msg.textContent = '保存中...';
+  const r = await fetch('/api/config', { method: 'POST', body });
+  const d = await r.json();
+  msg.style.color = r.ok ? '#4ade80' : '#f87171';
+  msg.textContent = r.ok ? '保存しました' : (d.error || 'エラー');
+  loadStatus(false);
+});
+loadStatus(true);
+loadLogs();
+setInterval(() => { loadStatus(false); loadLogs(); }, 2000);
+</script>
+</body>
+</html>)rawliteral";
+
+  server.send(200, "text/html; charset=utf-8", HTML_PAGE);
+}
+
+void handleApiStatus() {
+  server.send(200, "application/json; charset=utf-8", buildStatusJson());
+}
+
+void handleApiLogs() {
+  String json = "{\"count\":" + String(logCount) + ",\"logs\":[";
+  size_t startIdx = (logCount < LOG_RING_SIZE) ? 0 : logHead;
+  for (size_t i = 0; i < logCount; i++) {
+    if (i > 0) json += ",";
+    size_t idx = (startIdx + i) % LOG_RING_SIZE;
+    json += logRing[idx];
+  }
+  json += "]}";
+  server.send(200, "application/json; charset=utf-8", json);
+}
+
+bool extractJsonField(const String& body, const char* key, String& outVal) {
+  String pattern = String("\"") + key + "\"";
+  int kpos = body.indexOf(pattern);
+  if (kpos < 0) return false;
+  int colon = body.indexOf(':', kpos + pattern.length());
+  if (colon < 0) return false;
+  int p = colon + 1;
+  while (p < static_cast<int>(body.length()) && (body[p] == ' ' || body[p] == '\t')) p++;
+  if (p >= static_cast<int>(body.length())) return false;
+  if (body[p] == '"') {
+    int endq = body.indexOf('"', p + 1);
+    if (endq < 0) return false;
+    outVal = body.substring(p + 1, endq);
+    return true;
+  }
+  int endn = p;
+  while (endn < static_cast<int>(body.length()) && body[endn] != ',' && body[endn] != '}' && body[endn] != ' ') {
+    endn++;
+  }
+  outVal = body.substring(p, endn);
+  return outVal.length() > 0;
+}
+
+void handleApiConfig() {
+  String ipStr = server.hasArg("target_ip") ? server.arg("target_ip") : "";
+  String portStr = server.hasArg("target_port") ? server.arg("target_port") : "";
+  String pollStr = server.hasArg("poll_ms") ? server.arg("poll_ms") : "";
+
+  if (server.hasArg("plain")) {
+    const String& body = server.arg("plain");
+    if (ipStr.length() == 0) extractJsonField(body, "target_ip", ipStr);
+    if (portStr.length() == 0) extractJsonField(body, "target_port", portStr);
+    if (pollStr.length() == 0) extractJsonField(body, "poll_ms", pollStr);
+  }
+
+  if (ipStr.length() > 0) {
+    IPAddress parsed;
+    if (!parsed.fromString(ipStr)) {
+      server.send(400, "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"invalid target_ip\"}");
+      return;
+    }
+    udpTargetIp = parsed;
+  }
+
+  if (portStr.length() > 0) {
+    long p = portStr.toInt();
+    if (p < 1 || p > 65535) {
+      server.send(400, "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"invalid target_port\"}");
+      return;
+    }
+    udpTargetPort = static_cast<uint16_t>(p);
+  }
+
+  if (pollStr.length() > 0) {
+    long ms = pollStr.toInt();
+    if (ms < static_cast<long>(MIN_POLL_MS) || ms > static_cast<long>(MAX_POLL_MS)) {
+      server.send(400, "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"invalid poll_ms (100-60000)\"}");
+      return;
+    }
+    pollIntervalMs = static_cast<unsigned long>(ms);
+  }
+
+  saveConfig();
+
+  String res = "{\"ok\":true,\"target_ip\":\"" + udpTargetIp.toString() +
+               "\",\"target_port\":" + String(udpTargetPort) +
+               ",\"poll_ms\":" + String(pollIntervalMs) + "}";
+  server.send(200, "application/json; charset=utf-8", res);
+}
+
+void setupWebServer() {
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/api/status", HTTP_GET, handleApiStatus);
+  server.on("/api/logs", HTTP_GET, handleApiLogs);
+  server.on("/api/config", HTTP_POST, handleApiConfig);
+  server.begin();
 }
 
 void setupWiFi() {
@@ -198,9 +465,11 @@ void setup() {
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
 
+  loadConfig();
   initI2cBus();
   setupWiFi();
   setupOTA();
+  setupWebServer();
 
   visionReady = waitForVisionReady(8000UL);
   updateI2cScan();
@@ -214,13 +483,17 @@ void setup() {
 #endif
 
   String bootJson = String("{\"type\":\"boot\",\"ip\":\"") + WiFi.localIP().toString() +
-                    "\",\"i2c_0x62\":" + (visionReady ? "true" : "false") +
+                    "\",\"target_ip\":\"" + udpTargetIp.toString() +
+                    "\",\"target_port\":" + String(udpTargetPort) +
+                    ",\"poll_ms\":" + String(pollIntervalMs) +
+                    ",\"i2c_0x62\":" + (visionReady ? "true" : "false") +
                     ",\"sscma\":" + (USE_SSCMA_LIBRARY ? "true" : "false") + "}";
   sendUdpJson(bootJson);
 }
 
 void loop() {
   ArduinoOTA.handle();
+  server.handleClient();
 
   if (WiFi.status() != WL_CONNECTED) {
     unsigned long now = millis();
@@ -232,7 +505,7 @@ void loop() {
   }
 
   unsigned long now = millis();
-  if (now - lastPollMs >= POLL_INTERVAL_MS) {
+  if (now - lastPollMs >= pollIntervalMs) {
     lastPollMs = now;
     frameSeq++;
 
@@ -245,6 +518,7 @@ void loop() {
     Wire.setTimeOut(I2C_TIMEOUT_MS);
 
     uint8_t i2cErr = probeError(VISION_I2C_ADDR);
+    lastI2cErr = i2cErr;
     scan0x62 = (i2cErr == 0);
     if (ENABLE_FULL_I2C_SCAN) {
       scan0x28 = probeAddress(0x28);
@@ -276,6 +550,8 @@ void loop() {
     // 切り分けモード: endTransmission(true) のみで 0x62 の応答を確認
     ok = (i2cErr == 0);
 #endif
+
+    lastProbeOk = ok;
 
     if (i2cErr != 0 || !ok) {
       consecutiveOkCount = 0;
