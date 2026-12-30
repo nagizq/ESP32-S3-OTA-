@@ -40,7 +40,7 @@ constexpr int LED_PIN = LED_BUILTIN;
 constexpr int LED_PIN = 48;
 #endif
 
-constexpr const char* DEFAULT_TARGET_IP = "192.168.11.9";
+constexpr const char* DEFAULT_TARGET_IP = "192.168.11.3";
 constexpr uint16_t DEFAULT_TARGET_PORT = 39540;
 constexpr unsigned long DEFAULT_POLL_MS = 1000UL;
 constexpr unsigned long MIN_POLL_MS = 100UL;
@@ -64,7 +64,7 @@ WiFiUDP udp;
 WebServer server(80);
 Preferences prefs;
 
-IPAddress udpTargetIp(192, 168, 11, 9);
+IPAddress udpTargetIp(192, 168, 11, 3);
 uint16_t udpTargetPort = DEFAULT_TARGET_PORT;
 unsigned long pollIntervalMs = DEFAULT_POLL_MS;
 
