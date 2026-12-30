@@ -250,6 +250,25 @@ void sendUdpJson(const String& json) {
   udp.endPacket();
 }
 
+const char* sscmaErrName(int err) {
+  switch (err) {
+    case CMD_OK: return "CMD_OK";
+    case CMD_AGAIN: return "CMD_AGAIN";
+    case CMD_ELOG: return "CMD_ELOG";
+    case CMD_ETIMEDOUT: return "CMD_ETIMEDOUT";
+    case CMD_EIO: return "CMD_EIO";
+    case CMD_EINVAL: return "CMD_EINVAL";
+    case CMD_ENOMEM: return "CMD_ENOMEM";
+    case CMD_EBUSY: return "CMD_EBUSY";
+    case CMD_ENOTSUP: return "CMD_ENOTSUP";
+    case CMD_EPERM: return "CMD_EPERM";
+    case CMD_EUNKNOWN: return "CMD_EUNKNOWN";
+    case -1: return "BEGIN_FAILED";
+    case -2: return "DISABLED";
+    default: return "UNKNOWN";
+  }
+}
+
 String buildStatusJson() {
   unsigned long uptimeMs = millis();
   unsigned long sinceRecoveryMs = (recoveryCount > 0) ? (uptimeMs - lastI2cRecoveryMs) : 0;
@@ -272,6 +291,7 @@ String buildStatusJson() {
   json += ",\"sscma_begin_attempts\":" + String(sscmaBeginAttempts);
   json += ",\"sscma_last_result\":" + String(sscmaLastResult ? "true" : "false");
   json += ",\"sscma_last_err\":" + String(sscmaLastErr);
+  json += ",\"sscma_last_err_name\":\"" + String(sscmaErrName(sscmaLastErr)) + "\"";
   json += ",\"sscma_stage\":\"" + sscmaStage + "\"";
   json += ",\"sscma_last_attempt_ms\":" + String(sscmaLastAttemptMs);
   json += ",\"sscma_invoke_attempts\":" + String(sscmaInvokeAttempts);
@@ -497,7 +517,7 @@ bool tryInitSscma(bool bypassCooldown = false) {
   sscmaLastAttemptMs = now;
   sscmaStage = "begin";
 
-  bool res = AI.begin(&Wire);
+  bool res = AI.begin(&Wire, -1, VISION_I2C_ADDR, 4, I2C_CLOCK_HZ);
   Wire.setClock(I2C_CLOCK_HZ);
   Wire.setTimeOut(I2C_TIMEOUT_MS);
 
@@ -705,6 +725,7 @@ void loop() {
                   ",\"sscma\":" + (sscmaActive ? "true" : "false") +
                   ",\"sscma_stage\":\"" + sscmaStage + "\"" +
                   ",\"sscma_last_err\":" + String(sscmaLastErr) +
+                  ",\"sscma_last_err_name\":\"" + String(sscmaErrName(sscmaLastErr)) + "\"" +
                   ",\"sscma_invoke_attempts\":" + String(sscmaInvokeAttempts) +
                   ",\"sscma_invoke_ok_count\":" + String(sscmaInvokeOkCount) +
                   ",\"sscma_last_invoke_ms\":" + String(sscmaLastInvokeMs);
