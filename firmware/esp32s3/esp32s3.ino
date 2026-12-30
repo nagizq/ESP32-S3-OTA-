@@ -4,7 +4,12 @@
 #include <ArduinoOTA.h>
 #include <Wire.h>
 
-#if __has_include(<Seeed_Arduino_SSCMA.h>)
+// 切り分け用マクロ: 0 = SSCMA begin/invoke を呼ばず 0x62 endTransmission(true) のみ計測
+#ifndef ENABLE_SSCMA_PROBE
+#define ENABLE_SSCMA_PROBE 0
+#endif
+
+#if ENABLE_SSCMA_PROBE && __has_include(<Seeed_Arduino_SSCMA.h>)
 #define USE_SSCMA_LIBRARY 1
 #include <Seeed_Arduino_SSCMA.h>
 #else
@@ -56,6 +61,7 @@ unsigned long lastWifiRetryMs = 0;
 unsigned long lastI2cRecoveryMs = 0;
 unsigned long recoveryCount = 0;
 unsigned long frameSeq = 0;
+unsigned long consecutiveOkCount = 0;
 uint8_t consecutiveI2cFailures = 0;
 bool ledState = false;
 bool visionReady = false;
@@ -267,14 +273,12 @@ void loop() {
       }
     }
 #else
-    uint8_t buf[32] = {0};
-    size_t readLen = 0;
-    if (i2cErr == 0) {
-      ok = readVisionRaw(buf, sizeof(buf), readLen);
-    }
+    // 切り分けモード: endTransmission(true) のみで 0x62 の応答を確認
+    ok = (i2cErr == 0);
 #endif
 
     if (i2cErr != 0 || !ok) {
+      consecutiveOkCount = 0;
       if (consecutiveI2cFailures < 255) {
         consecutiveI2cFailures++;
       }
@@ -285,6 +289,7 @@ void loop() {
       }
       visionReady = false;
     } else {
+      consecutiveOkCount++;
       consecutiveI2cFailures = 0;
       visionReady = true;
     }
@@ -295,6 +300,7 @@ void loop() {
     String json = "{\"type\":\"vision_probe\",\"seq\":" + String(frameSeq) +
                   ",\"i2c_err\":" + String(i2cErr) +
                   ",\"ok\":" + (ok ? "true" : "false") +
+                  ",\"ok_streak\":" + String(consecutiveOkCount) +
                   ",\"addr\":\"0x62\"" +
                   ",\"i2c_0x62\":" + (scan0x62 ? "true" : "false") +
 #if USE_SSCMA_LIBRARY
@@ -305,7 +311,6 @@ void loop() {
                   ",\"keypoints\":" + String(keypointsCount) +
 #else
                   ",\"sscma\":false" +
-                  ",\"bytes\":" + String(readLen) +
 #endif
                   ",\"recovered\":" + (recovered ? "true" : "false") +
                   ",\"recovery_cnt\":" + String(recoveryCount) +
