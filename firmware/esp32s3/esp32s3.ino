@@ -43,10 +43,10 @@ const IPAddress UDP_TARGET_IP(192, 168, 11, 9);
 constexpr uint16_t UDP_TARGET_PORT = 39540;
 constexpr const char* OTA_HOSTNAME = "esp32s3-ota";
 
-constexpr unsigned long POLL_INTERVAL_MS = 200UL;
+constexpr unsigned long POLL_INTERVAL_MS = 1000UL;
 constexpr unsigned long WIFI_RETRY_INTERVAL_MS = 10000UL;
-constexpr unsigned long I2C_RECOVERY_COOLDOWN_MS = 3000UL;
-constexpr uint8_t I2C_FAIL_THRESHOLD = 3;
+constexpr unsigned long I2C_RECOVERY_COOLDOWN_MS = 5000UL;
+constexpr uint8_t I2C_FAIL_THRESHOLD = 5;
 
 WiFiUDP udp;
 unsigned long lastPollMs = 0;
@@ -220,11 +220,12 @@ void loop() {
     lastPollMs = now;
     frameSeq++;
 
-    if (frameSeq % 50 == 0) {
+    if (frameSeq % 10 == 0) {
       ledState = !ledState;
       digitalWrite(LED_PIN, ledState ? HIGH : LOW);
     }
 
+    Wire.setClock(I2C_CLOCK_HZ);
     uint8_t i2cErr = probeError(VISION_I2C_ADDR);
     scan0x62 = (i2cErr == 0);
     scan0x28 = probeAddress(0x28);
@@ -262,7 +263,7 @@ void loop() {
       if (consecutiveI2cFailures < 255) {
         consecutiveI2cFailures++;
       }
-      if (i2cErr != 0 || consecutiveI2cFailures >= I2C_FAIL_THRESHOLD) {
+      if (consecutiveI2cFailures >= I2C_FAIL_THRESHOLD) {
         recoverI2cBus();
         recovered = true;
         consecutiveI2cFailures = 0;
