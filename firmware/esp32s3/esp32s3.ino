@@ -32,6 +32,8 @@ constexpr int I2C_SDA_PIN = 8;
 constexpr int I2C_SCL_PIN = 9;
 constexpr uint8_t VISION_I2C_ADDR = 0x62;
 constexpr uint32_t I2C_CLOCK_HZ = 100000UL;
+constexpr uint16_t I2C_TIMEOUT_MS = 1000;
+constexpr bool ENABLE_FULL_I2C_SCAN = false;
 
 #ifdef LED_BUILTIN
 constexpr int LED_PIN = LED_BUILTIN;
@@ -52,6 +54,7 @@ WiFiUDP udp;
 unsigned long lastPollMs = 0;
 unsigned long lastWifiRetryMs = 0;
 unsigned long lastI2cRecoveryMs = 0;
+unsigned long recoveryCount = 0;
 unsigned long frameSeq = 0;
 uint8_t consecutiveI2cFailures = 0;
 bool ledState = false;
@@ -77,6 +80,7 @@ bool probeAddress(uint8_t addr) {
 void initI2cBus() {
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
   Wire.setClock(I2C_CLOCK_HZ);
+  Wire.setTimeOut(I2C_TIMEOUT_MS);
 }
 
 // SDA が Low に張り付いたスレーブを解放するため SCL に最大9クロック送出し、Wire を再初期化する
@@ -86,6 +90,7 @@ void recoverI2cBus() {
     return;
   }
   lastI2cRecoveryMs = now;
+  recoveryCount++;
 
   Wire.end();
 
@@ -121,6 +126,10 @@ void recoverI2cBus() {
 }
 
 void updateI2cScan() {
+  if (!ENABLE_FULL_I2C_SCAN) {
+    scan0x62 = probeAddress(VISION_I2C_ADDR);
+    return;
+  }
   scan0x28 = probeAddress(0x28);
   scan0x62 = probeAddress(0x62);
   scan0x79 = probeAddress(0x79);
@@ -194,6 +203,7 @@ void setup() {
   if (visionReady) {
     sscmaInitialized = AI.begin(&Wire);
     Wire.setClock(I2C_CLOCK_HZ);
+    Wire.setTimeOut(I2C_TIMEOUT_MS);
   }
 #endif
 
@@ -226,10 +236,14 @@ void loop() {
     }
 
     Wire.setClock(I2C_CLOCK_HZ);
+    Wire.setTimeOut(I2C_TIMEOUT_MS);
+
     uint8_t i2cErr = probeError(VISION_I2C_ADDR);
     scan0x62 = (i2cErr == 0);
-    scan0x28 = probeAddress(0x28);
-    scan0x79 = probeAddress(0x79);
+    if (ENABLE_FULL_I2C_SCAN) {
+      scan0x28 = probeAddress(0x28);
+      scan0x79 = probeAddress(0x79);
+    }
 
     bool ok = false;
     bool recovered = false;
@@ -243,6 +257,7 @@ void loop() {
       if (!sscmaInitialized) {
         sscmaInitialized = AI.begin(&Wire);
         Wire.setClock(I2C_CLOCK_HZ);
+        Wire.setTimeOut(I2C_TIMEOUT_MS);
       }
       if (sscmaInitialized && AI.invoke(1, false, false) == CMD_OK) {
         ok = true;
@@ -274,12 +289,17 @@ void loop() {
       visionReady = true;
     }
 
+    unsigned long uptimeMs = millis();
+    unsigned long sinceRecoveryMs = (recoveryCount > 0) ? (uptimeMs - lastI2cRecoveryMs) : 0;
+
     String json = "{\"type\":\"vision_probe\",\"seq\":" + String(frameSeq) +
                   ",\"i2c_err\":" + String(i2cErr) +
                   ",\"ok\":" + (ok ? "true" : "false") +
                   ",\"addr\":\"0x62\"" +
+                  ",\"i2c_0x62\":" + (scan0x62 ? "true" : "false") +
 #if USE_SSCMA_LIBRARY
                   ",\"sscma\":true" +
+                  ",\"sscma_init\":" + (sscmaInitialized ? "true" : "false") +
                   ",\"boxes\":" + String(boxesCount) +
                   ",\"classes\":" + String(classesCount) +
                   ",\"keypoints\":" + String(keypointsCount) +
@@ -288,10 +308,18 @@ void loop() {
                   ",\"bytes\":" + String(readLen) +
 #endif
                   ",\"recovered\":" + (recovered ? "true" : "false") +
-                  ",\"led\":" + (ledState ? "1" : "0") +
-                  ",\"scan\":{\"0x28\":" + (scan0x28 ? "true" : "false") +
-                  ",\"0x62\":" + (scan0x62 ? "true" : "false") +
-                  ",\"0x79\":" + (scan0x79 ? "true" : "false") + "}}";
+                  ",\"recovery_cnt\":" + String(recoveryCount) +
+                  ",\"since_recovery_ms\":" + String(sinceRecoveryMs) +
+                  ",\"uptime_ms\":" + String(uptimeMs) +
+                  ",\"led\":" + (ledState ? "1" : "0");
+
+    if (ENABLE_FULL_I2C_SCAN) {
+      json += String(",\"scan\":{\"0x28\":") + (scan0x28 ? "true" : "false") +
+              ",\"0x62\":" + (scan0x62 ? "true" : "false") +
+              ",\"0x79\":" + (scan0x79 ? "true" : "false") + "}";
+    }
+    json += "}";
+
     sendUdpJson(json);
   }
 }
