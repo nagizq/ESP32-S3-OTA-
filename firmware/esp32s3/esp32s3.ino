@@ -4,6 +4,18 @@
 #include <ArduinoOTA.h>
 #include <Wire.h>
 
+#if __has_include(<Seeed_Arduino_SSCMA.h>)
+#define USE_SSCMA_LIBRARY 1
+#include <Seeed_Arduino_SSCMA.h>
+#else
+#define USE_SSCMA_LIBRARY 0
+#endif
+
+// ============================================================================
+// Wi-Fi 認証情報の設定（ビルド時マクロ / 別ヘッダでの分離を維持）
+// 1. 別ヘッダ: 同ディレクトリに `wifi_secrets.h` を配置して WIFI_SSID / WIFI_PASS を定義
+// 2. ビルド時マクロ: -DWIFI_SSID="..." -DWIFI_PASS="..." で注入
+// ============================================================================
 #if __has_include("wifi_secrets.h")
 #include "wifi_secrets.h"
 #endif
@@ -19,6 +31,7 @@
 constexpr int I2C_SDA_PIN = 8;
 constexpr int I2C_SCL_PIN = 9;
 constexpr uint8_t VISION_I2C_ADDR = 0x62;
+constexpr uint32_t I2C_CLOCK_HZ = 100000UL;
 
 #ifdef LED_BUILTIN
 constexpr int LED_PIN = LED_BUILTIN;
@@ -32,24 +45,79 @@ constexpr const char* OTA_HOSTNAME = "esp32s3-ota";
 
 constexpr unsigned long POLL_INTERVAL_MS = 200UL;
 constexpr unsigned long WIFI_RETRY_INTERVAL_MS = 10000UL;
+constexpr unsigned long I2C_RECOVERY_COOLDOWN_MS = 3000UL;
+constexpr uint8_t I2C_FAIL_THRESHOLD = 3;
 
 WiFiUDP udp;
 unsigned long lastPollMs = 0;
 unsigned long lastWifiRetryMs = 0;
+unsigned long lastI2cRecoveryMs = 0;
 unsigned long frameSeq = 0;
+uint8_t consecutiveI2cFailures = 0;
 bool ledState = false;
 bool visionReady = false;
 bool scan0x28 = false;
 bool scan0x62 = false;
 bool scan0x79 = false;
 
+#if USE_SSCMA_LIBRARY
+SSCMA AI;
+bool sscmaInitialized = false;
+#endif
+
 uint8_t probeError(uint8_t addr) {
   Wire.beginTransmission(addr);
-  return Wire.endTransmission();
+  return Wire.endTransmission(true);
 }
 
 bool probeAddress(uint8_t addr) {
   return probeError(addr) == 0;
+}
+
+void initI2cBus() {
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+  Wire.setClock(I2C_CLOCK_HZ);
+}
+
+// SDA が Low に張り付いたスレーブを解放するため SCL に最大9クロック送出し、Wire を再初期化する
+void recoverI2cBus() {
+  unsigned long now = millis();
+  if (now - lastI2cRecoveryMs < I2C_RECOVERY_COOLDOWN_MS) {
+    return;
+  }
+  lastI2cRecoveryMs = now;
+
+  Wire.end();
+
+  pinMode(I2C_SDA_PIN, INPUT_PULLUP);
+  pinMode(I2C_SCL_PIN, OUTPUT);
+  digitalWrite(I2C_SCL_PIN, HIGH);
+  delayMicroseconds(5);
+
+  for (int i = 0; i < 9; i++) {
+    if (digitalRead(I2C_SDA_PIN) == HIGH) {
+      break;
+    }
+    digitalWrite(I2C_SCL_PIN, LOW);
+    delayMicroseconds(5);
+    digitalWrite(I2C_SCL_PIN, HIGH);
+    delayMicroseconds(5);
+  }
+
+  // STOP コンディション相当の解放
+  pinMode(I2C_SDA_PIN, OUTPUT);
+  digitalWrite(I2C_SDA_PIN, LOW);
+  delayMicroseconds(5);
+  digitalWrite(I2C_SCL_PIN, HIGH);
+  delayMicroseconds(5);
+  digitalWrite(I2C_SDA_PIN, HIGH);
+  delayMicroseconds(5);
+
+  initI2cBus();
+
+#if USE_SSCMA_LIBRARY
+  sscmaInitialized = false;
+#endif
 }
 
 void updateI2cScan() {
@@ -73,7 +141,6 @@ bool waitForVisionReady(unsigned long timeoutMs = 8000UL) {
   return false;
 }
 
-// SSCMA I2C 読み出しの差し替えポイント（まずはステータス/生バイト確認を返す形）
 bool readVisionRaw(uint8_t* outBuf, size_t len, size_t& outRead) {
   outRead = 0;
   if (!probeAddress(VISION_I2C_ADDR)) {
@@ -116,17 +183,23 @@ void setup() {
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
 
-  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
-  Wire.setClock(100000);
-
+  initI2cBus();
   setupWiFi();
   setupOTA();
 
   visionReady = waitForVisionReady(8000UL);
   updateI2cScan();
 
+#if USE_SSCMA_LIBRARY
+  if (visionReady) {
+    sscmaInitialized = AI.begin(&Wire);
+    Wire.setClock(I2C_CLOCK_HZ);
+  }
+#endif
+
   String bootJson = String("{\"type\":\"boot\",\"ip\":\"") + WiFi.localIP().toString() +
-                    "\",\"i2c_0x62\":" + (visionReady ? "true" : "false") + "}";
+                    "\",\"i2c_0x62\":" + (visionReady ? "true" : "false") +
+                    ",\"sscma\":" + (USE_SSCMA_LIBRARY ? "true" : "false") + "}";
   sendUdpJson(bootJson);
 }
 
@@ -157,19 +230,63 @@ void loop() {
     scan0x28 = probeAddress(0x28);
     scan0x79 = probeAddress(0x79);
 
+    bool ok = false;
+    bool recovered = false;
+
+#if USE_SSCMA_LIBRARY
+    size_t boxesCount = 0;
+    size_t classesCount = 0;
+    size_t keypointsCount = 0;
+
+    if (i2cErr == 0) {
+      if (!sscmaInitialized) {
+        sscmaInitialized = AI.begin(&Wire);
+        Wire.setClock(I2C_CLOCK_HZ);
+      }
+      if (sscmaInitialized && AI.invoke(1, false, false) == CMD_OK) {
+        ok = true;
+        boxesCount = AI.boxes().size();
+        classesCount = AI.classes().size();
+        keypointsCount = AI.keypoints().size();
+      }
+    }
+#else
     uint8_t buf[32] = {0};
     size_t readLen = 0;
-    bool ok = readVisionRaw(buf, sizeof(buf), readLen);
-    if (!ok) {
-      visionReady = (i2cErr == 0);
+    if (i2cErr == 0) {
+      ok = readVisionRaw(buf, sizeof(buf), readLen);
+    }
+#endif
+
+    if (i2cErr != 0 || !ok) {
+      if (consecutiveI2cFailures < 255) {
+        consecutiveI2cFailures++;
+      }
+      if (i2cErr != 0 || consecutiveI2cFailures >= I2C_FAIL_THRESHOLD) {
+        recoverI2cBus();
+        recovered = true;
+        consecutiveI2cFailures = 0;
+      }
+      visionReady = false;
     } else {
+      consecutiveI2cFailures = 0;
       visionReady = true;
     }
 
     String json = "{\"type\":\"vision_probe\",\"seq\":" + String(frameSeq) +
                   ",\"i2c_err\":" + String(i2cErr) +
                   ",\"ok\":" + (ok ? "true" : "false") +
-                  ",\"addr\":\"0x62\",\"bytes\":" + String(readLen) +
+                  ",\"addr\":\"0x62\"" +
+#if USE_SSCMA_LIBRARY
+                  ",\"sscma\":true" +
+                  ",\"boxes\":" + String(boxesCount) +
+                  ",\"classes\":" + String(classesCount) +
+                  ",\"keypoints\":" + String(keypointsCount) +
+#else
+                  ",\"sscma\":false" +
+                  ",\"bytes\":" + String(readLen) +
+#endif
+                  ",\"recovered\":" + (recovered ? "true" : "false") +
                   ",\"led\":" + (ledState ? "1" : "0") +
                   ",\"scan\":{\"0x28\":" + (scan0x28 ? "true" : "false") +
                   ",\"0x62\":" + (scan0x62 ? "true" : "false") +
