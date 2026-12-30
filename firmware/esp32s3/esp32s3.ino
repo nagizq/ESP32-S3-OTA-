@@ -91,6 +91,13 @@ bool sscmaLastResult = false;
 int sscmaLastErr = 0;
 String sscmaStage = USE_SSCMA_LIBRARY ? "not_started" : "disabled";
 unsigned long sscmaLastAttemptMs = 0;
+unsigned long sscmaBeginElapsedMs = 0;
+String sscmaRetryReason = "none";
+uint8_t sscmaDiagTxErr = 255;
+int sscmaDiagAvailGot = 0;
+int sscmaDiagAvailVal = -1;
+String sscmaDiagRawHex = "";
+uint32_t i2cActiveClockHz = I2C_CLOCK_HZ;
 unsigned long sscmaReadyAtMs = 0;
 unsigned long sscmaInvokeAttempts = 0;
 unsigned long sscmaInvokeOkCount = 0;
@@ -294,6 +301,13 @@ String buildStatusJson() {
   json += ",\"sscma_last_err_name\":\"" + String(sscmaErrName(sscmaLastErr)) + "\"";
   json += ",\"sscma_stage\":\"" + sscmaStage + "\"";
   json += ",\"sscma_last_attempt_ms\":" + String(sscmaLastAttemptMs);
+  json += ",\"sscma_begin_elapsed_ms\":" + String(sscmaBeginElapsedMs);
+  json += ",\"sscma_retry_reason\":\"" + sscmaRetryReason + "\"";
+  json += ",\"i2c_clock_hz\":" + String(i2cActiveClockHz);
+  json += ",\"sscma_tx_err\":" + String(sscmaDiagTxErr);
+  json += ",\"sscma_avail_got\":" + String(sscmaDiagAvailGot);
+  json += ",\"sscma_avail_val\":" + String(sscmaDiagAvailVal);
+  json += ",\"sscma_avail_raw\":\"" + sscmaDiagRawHex + "\"";
   json += ",\"sscma_invoke_attempts\":" + String(sscmaInvokeAttempts);
   json += ",\"sscma_invoke_ok_count\":" + String(sscmaInvokeOkCount);
   json += ",\"sscma_last_invoke_ms\":" + String(sscmaLastInvokeMs);
@@ -506,7 +520,34 @@ void setupOTA() {
   ArduinoOTA.begin();
 }
 
-bool tryInitSscma(bool bypassCooldown = false) {
+void probeSscmaTransport() {
+  uint8_t cmd[6] = {0x10, 0x03, 0x00, 0x00, 0x00, 0x00}; // FEATURE_TRANSPORT + CMD_AVAILABLE
+  Wire.beginTransmission(VISION_I2C_ADDR);
+  Wire.write(cmd, sizeof(cmd));
+  sscmaDiagTxErr = Wire.endTransmission(true);
+  sscmaDiagAvailGot = 0;
+  sscmaDiagAvailVal = -1;
+  sscmaDiagRawHex = "";
+  if (sscmaDiagTxErr == 0) {
+    delay(4);
+    uint8_t buf[2] = {0, 0};
+    int got = Wire.requestFrom(VISION_I2C_ADDR, static_cast<uint8_t>(2));
+    while (Wire.available() && sscmaDiagAvailGot < 2) {
+      buf[sscmaDiagAvailGot++] = static_cast<uint8_t>(Wire.read());
+    }
+    if (sscmaDiagAvailGot > 0) {
+      sscmaDiagAvailVal = (static_cast<int>(buf[0]) << 8) | buf[1];
+      char hexBuf[8];
+      snprintf(hexBuf, sizeof(hexBuf), "%02X%02X", buf[0], buf[1]);
+      sscmaDiagRawHex = hexBuf;
+    } else if (got == 0) {
+      sscmaDiagRawHex = "empty";
+    }
+  }
+  i2cActiveClockHz = Wire.getClock();
+}
+
+bool tryInitSscma(const char* reason, bool bypassCooldown = false) {
 #if USE_SSCMA_LIBRARY
   unsigned long now = millis();
   if (!bypassCooldown && sscmaBeginAttempts > 0 && (now - sscmaLastAttemptMs < SSCMA_BEGIN_COOLDOWN_MS)) {
@@ -515,11 +556,20 @@ bool tryInitSscma(bool bypassCooldown = false) {
 
   sscmaBeginAttempts++;
   sscmaLastAttemptMs = now;
+  sscmaRetryReason = reason;
   sscmaStage = "begin";
 
-  bool res = AI.begin(&Wire, -1, VISION_I2C_ADDR, 4, I2C_CLOCK_HZ);
   Wire.setClock(I2C_CLOCK_HZ);
   Wire.setTimeOut(I2C_TIMEOUT_MS);
+  probeSscmaTransport();
+
+  unsigned long beginStart = millis();
+  bool res = AI.begin(&Wire, -1, VISION_I2C_ADDR, 4, I2C_CLOCK_HZ);
+  sscmaBeginElapsedMs = millis() - beginStart;
+
+  Wire.setClock(I2C_CLOCK_HZ);
+  Wire.setTimeOut(I2C_TIMEOUT_MS);
+  i2cActiveClockHz = Wire.getClock();
 
   sscmaInitialized = res;
   sscmaLastResult = res;
@@ -532,7 +582,20 @@ bool tryInitSscma(bool bypassCooldown = false) {
   } else {
     sscmaLastErr = -1;
     sscmaStage = "begin_failed";
+    probeSscmaTransport();
   }
+
+  String diagJson = "{\"type\":\"sscma_diag\",\"attempt\":" + String(sscmaBeginAttempts) +
+                    ",\"reason\":\"" + sscmaRetryReason + "\"" +
+                    ",\"ok\":" + (res ? "true" : "false") +
+                    ",\"stage\":\"" + sscmaStage + "\"" +
+                    ",\"elapsed_ms\":" + String(sscmaBeginElapsedMs) +
+                    ",\"i2c_clock_hz\":" + String(i2cActiveClockHz) +
+                    ",\"tx_err\":" + String(sscmaDiagTxErr) +
+                    ",\"avail_got\":" + String(sscmaDiagAvailGot) +
+                    ",\"avail_val\":" + String(sscmaDiagAvailVal) +
+                    ",\"avail_raw\":\"" + sscmaDiagRawHex + "\"}";
+  pushLog(diagJson);
   return res;
 #else
   sscmaStage = "disabled";
@@ -558,7 +621,7 @@ void setup() {
 
 #if USE_SSCMA_LIBRARY
   if (visionReady) {
-    tryInitSscma(true);
+    tryInitSscma("boot", true);
   } else {
     sscmaStage = "waiting_0x62";
   }
@@ -572,7 +635,9 @@ void setup() {
                     ",\"i2c_0x62\":" + (visionReady ? "true" : "false") +
                     ",\"sscma\":" + (sscmaActive ? "true" : "false") +
                     ",\"sscma_stage\":\"" + sscmaStage + "\"" +
-                    ",\"sscma_last_err\":" + String(sscmaLastErr) + "}";
+                    ",\"sscma_last_err\":" + String(sscmaLastErr) +
+                    ",\"sscma_begin_elapsed_ms\":" + String(sscmaBeginElapsedMs) +
+                    ",\"i2c_clock_hz\":" + String(i2cActiveClockHz) + "}";
   sendUdpJson(bootJson);
 }
 
@@ -624,7 +689,7 @@ void loop() {
         consecutiveI2cOkForSscma++;
       }
       if (!sscmaInitialized && consecutiveI2cOkForSscma >= SSCMA_RETRY_OK_STREAK) {
-        tryInitSscma(false);
+        tryInitSscma(sscmaBeginAttempts == 0 ? "ok_streak" : "cooldown_retry", false);
       }
 
       if (sscmaInitialized) {
