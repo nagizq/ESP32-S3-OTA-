@@ -32,6 +32,10 @@ jobs:
           arduino-cli lib install "ArduinoJson"
           arduino-cli lib install --git-url https://github.com/Seeed-Studio/Seeed_Arduino_SSCMA.git
           arduino-cli lib list
+          echo "=== Verifying Seeed_Arduino_SSCMA placement ==="
+          find "${HOME}/Arduino/libraries" -maxdepth 4 -iname "*SSCMA*"
+          test -f "${HOME}/Arduino/libraries/Seeed_Arduino_SSCMA/src/Seeed_Arduino_SSCMA.h" || \
+            find "${HOME}/Arduino/libraries" -name "Seeed_Arduino_SSCMA.h" | grep -q "Seeed_Arduino_SSCMA.h"
 
       - name: Compile ESP32-S3 sketch with --export-binaries
         env:

@@ -6,18 +6,9 @@
 #include <WebServer.h>
 #include <Preferences.h>
 
-// SSCMA 初期化・推論プローブ制御: 1 = Seeed_Arduino_SSCMA 使用, 0 = 0x62 endTransmission(true) のみ
-// ※ arduino-cli のライブラリ自動検出は __has_include() 内を検出できないため直接 #include する
-#ifndef ENABLE_SSCMA_PROBE
-#define ENABLE_SSCMA_PROBE 1
-#endif
-
-#if ENABLE_SSCMA_PROBE
+// Seeed_Arduino_SSCMA を無条件で有効化（未配置時はサイレントに disabled へ落とさずコンパイルエラーにする）
 #define USE_SSCMA_LIBRARY 1
 #include <Seeed_Arduino_SSCMA.h>
-#else
-#define USE_SSCMA_LIBRARY 0
-#endif
 
 // ============================================================================
 // Wi-Fi 認証情報の設定（ビルド時マクロ / 別ヘッダでの分離を維持）
