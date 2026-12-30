@@ -52,6 +52,10 @@ constexpr unsigned long I2C_RECOVERY_COOLDOWN_MS = 5000UL;
 constexpr uint8_t I2C_FAIL_THRESHOLD = 5;
 constexpr unsigned long SSCMA_BEGIN_COOLDOWN_MS = 10000UL;
 constexpr uint8_t SSCMA_RETRY_OK_STREAK = 3;
+constexpr unsigned long SSCMA_POST_BEGIN_WAIT_MS = 800UL;
+constexpr unsigned long SSCMA_INVOKE_MIN_COOLDOWN_MS = 1000UL;
+constexpr unsigned long SSCMA_INVOKE_MAX_BACKOFF_MS = 8000UL;
+constexpr uint8_t SSCMA_INVOKE_RECOVERY_THRESHOLD = 10;
 
 constexpr size_t LOG_RING_SIZE = 64;
 constexpr const char* PREF_NAMESPACE = "ota_cfg";
@@ -68,10 +72,12 @@ unsigned long lastPollMs = 0;
 unsigned long lastWifiRetryMs = 0;
 unsigned long lastI2cRecoveryMs = 0;
 unsigned long recoveryCount = 0;
+String lastRecoveryTrigger = "none";
 unsigned long frameSeq = 0;
 unsigned long consecutiveOkCount = 0;
 uint8_t consecutiveI2cFailures = 0;
 uint8_t consecutiveI2cOkForSscma = 0;
+uint8_t consecutiveInvokeFailures = 0;
 uint8_t lastI2cErr = 0;
 bool lastProbeOk = false;
 bool ledState = false;
@@ -85,6 +91,11 @@ bool sscmaLastResult = false;
 int sscmaLastErr = 0;
 String sscmaStage = USE_SSCMA_LIBRARY ? "not_started" : "disabled";
 unsigned long sscmaLastAttemptMs = 0;
+unsigned long sscmaReadyAtMs = 0;
+unsigned long sscmaInvokeAttempts = 0;
+unsigned long sscmaInvokeOkCount = 0;
+unsigned long sscmaLastInvokeMs = 0;
+unsigned long sscmaInvokeBackoffMs = SSCMA_INVOKE_MIN_COOLDOWN_MS;
 
 String logRing[LOG_RING_SIZE];
 size_t logHead = 0;
@@ -148,13 +159,14 @@ void initI2cBus() {
 }
 
 // SDA が Low に張り付いたスレーブを解放するため SCL に最大9クロック送出し、Wire を再初期化する
-void recoverI2cBus() {
+bool recoverI2cBus(const char* triggerSource) {
   unsigned long now = millis();
   if (now - lastI2cRecoveryMs < I2C_RECOVERY_COOLDOWN_MS) {
-    return;
+    return false;
   }
   lastI2cRecoveryMs = now;
   recoveryCount++;
+  lastRecoveryTrigger = triggerSource;
 
   Wire.end();
 
@@ -186,7 +198,9 @@ void recoverI2cBus() {
 
 #if USE_SSCMA_LIBRARY
   sscmaInitialized = false;
+  consecutiveInvokeFailures = 0;
 #endif
+  return true;
 }
 
 void updateI2cScan() {
@@ -260,7 +274,11 @@ String buildStatusJson() {
   json += ",\"sscma_last_err\":" + String(sscmaLastErr);
   json += ",\"sscma_stage\":\"" + sscmaStage + "\"";
   json += ",\"sscma_last_attempt_ms\":" + String(sscmaLastAttemptMs);
+  json += ",\"sscma_invoke_attempts\":" + String(sscmaInvokeAttempts);
+  json += ",\"sscma_invoke_ok_count\":" + String(sscmaInvokeOkCount);
+  json += ",\"sscma_last_invoke_ms\":" + String(sscmaLastInvokeMs);
   json += ",\"recovery_cnt\":" + String(recoveryCount);
+  json += ",\"recovery_trigger\":\"" + lastRecoveryTrigger + "\"";
   json += ",\"since_recovery_ms\":" + String(sinceRecoveryMs);
   json += ",\"uptime_ms\":" + String(uptimeMs);
   json += ",\"log_count\":" + String(logCount);
@@ -488,6 +506,9 @@ bool tryInitSscma(bool bypassCooldown = false) {
   if (res) {
     sscmaLastErr = 0;
     sscmaStage = "ready";
+    sscmaReadyAtMs = millis();
+    sscmaInvokeBackoffMs = SSCMA_INVOKE_MIN_COOLDOWN_MS;
+    consecutiveInvokeFailures = 0;
   } else {
     sscmaLastErr = -1;
     sscmaStage = "begin_failed";
@@ -578,6 +599,7 @@ void loop() {
     size_t keypointsCount = 0;
 
     if (i2cErr == 0) {
+      consecutiveI2cFailures = 0;
       if (consecutiveI2cOkForSscma < 255) {
         consecutiveI2cOkForSscma++;
       }
@@ -586,49 +608,87 @@ void loop() {
       }
 
       if (sscmaInitialized) {
-        int invokeRet = AI.invoke(1, false, false);
-        if (invokeRet == CMD_OK) {
-          ok = true;
-          sscmaLastResult = true;
-          sscmaLastErr = 0;
-          sscmaStage = "invoke_ok";
-          boxesCount = AI.boxes().size();
-          classesCount = AI.classes().size();
-          keypointsCount = AI.keypoints().size();
+        bool postBeginReady = (now - sscmaReadyAtMs >= SSCMA_POST_BEGIN_WAIT_MS);
+        bool backoffReady = (sscmaLastInvokeMs == 0) || (now - sscmaLastInvokeMs >= sscmaInvokeBackoffMs);
+
+        if (postBeginReady && backoffReady) {
+          sscmaInvokeAttempts++;
+          sscmaLastInvokeMs = now;
+          int invokeRet = AI.invoke(1, false, false);
+          if (invokeRet == CMD_OK) {
+            ok = true;
+            sscmaInvokeOkCount++;
+            consecutiveInvokeFailures = 0;
+            sscmaInvokeBackoffMs = SSCMA_INVOKE_MIN_COOLDOWN_MS;
+            sscmaLastResult = true;
+            sscmaLastErr = 0;
+            sscmaStage = "invoke_ok";
+            boxesCount = AI.boxes().size();
+            classesCount = AI.classes().size();
+            keypointsCount = AI.keypoints().size();
+          } else {
+            ok = false;
+            if (consecutiveInvokeFailures < 255) {
+              consecutiveInvokeFailures++;
+            }
+            if (sscmaInvokeBackoffMs < SSCMA_INVOKE_MAX_BACKOFF_MS) {
+              unsigned long nextBackoff = sscmaInvokeBackoffMs * 2UL;
+              sscmaInvokeBackoffMs = (nextBackoff > SSCMA_INVOKE_MAX_BACKOFF_MS) ? SSCMA_INVOKE_MAX_BACKOFF_MS : nextBackoff;
+            }
+            sscmaLastResult = false;
+            sscmaLastErr = invokeRet;
+            sscmaStage = "invoke_err";
+            if (consecutiveInvokeFailures >= SSCMA_INVOKE_RECOVERY_THRESHOLD) {
+              if (recoverI2cBus("invoke")) {
+                recovered = true;
+                consecutiveI2cOkForSscma = 0;
+              }
+              consecutiveInvokeFailures = 0;
+            }
+          }
         } else {
-          ok = false;
-          sscmaLastResult = false;
-          sscmaLastErr = invokeRet;
-          sscmaStage = "invoke_err";
+          // begin 後の安定待ちまたは invoke バックオフ中は I2C 疎通のみ維持
+          ok = true;
         }
       } else {
-        // I2C 0x62 は応答しているため、SSCMA 初期化待ち中は I2C 疎通 OK とみなす
         ok = true;
       }
     } else {
       consecutiveI2cOkForSscma = 0;
+      if (consecutiveI2cFailures < 255) {
+        consecutiveI2cFailures++;
+      }
+      if (consecutiveI2cFailures >= I2C_FAIL_THRESHOLD) {
+        if (recoverI2cBus("probe")) {
+          recovered = true;
+        }
+        consecutiveI2cFailures = 0;
+      }
     }
 #else
     ok = (i2cErr == 0);
+    if (i2cErr != 0) {
+      if (consecutiveI2cFailures < 255) {
+        consecutiveI2cFailures++;
+      }
+      if (consecutiveI2cFailures >= I2C_FAIL_THRESHOLD) {
+        if (recoverI2cBus("probe")) {
+          recovered = true;
+        }
+        consecutiveI2cFailures = 0;
+      }
+    } else {
+      consecutiveI2cFailures = 0;
+    }
 #endif
 
     lastProbeOk = ok;
 
     if (i2cErr != 0 || !ok) {
       consecutiveOkCount = 0;
-      if (consecutiveI2cFailures < 255) {
-        consecutiveI2cFailures++;
-      }
-      if (consecutiveI2cFailures >= I2C_FAIL_THRESHOLD) {
-        recoverI2cBus();
-        recovered = true;
-        consecutiveI2cFailures = 0;
-        consecutiveI2cOkForSscma = 0;
-      }
       visionReady = false;
     } else {
       consecutiveOkCount++;
-      consecutiveI2cFailures = 0;
       visionReady = true;
     }
 
@@ -644,7 +704,10 @@ void loop() {
                   ",\"i2c_0x62\":" + (scan0x62 ? "true" : "false") +
                   ",\"sscma\":" + (sscmaActive ? "true" : "false") +
                   ",\"sscma_stage\":\"" + sscmaStage + "\"" +
-                  ",\"sscma_last_err\":" + String(sscmaLastErr);
+                  ",\"sscma_last_err\":" + String(sscmaLastErr) +
+                  ",\"sscma_invoke_attempts\":" + String(sscmaInvokeAttempts) +
+                  ",\"sscma_invoke_ok_count\":" + String(sscmaInvokeOkCount) +
+                  ",\"sscma_last_invoke_ms\":" + String(sscmaLastInvokeMs);
 
 #if USE_SSCMA_LIBRARY
     if (sscmaActive) {
@@ -656,6 +719,7 @@ void loop() {
 
     json += ",\"recovered\":" + String(recovered ? "true" : "false") +
             ",\"recovery_cnt\":" + String(recoveryCount) +
+            ",\"recovery_trigger\":\"" + lastRecoveryTrigger + "\"" +
             ",\"since_recovery_ms\":" + String(sinceRecoveryMs) +
             ",\"uptime_ms\":" + String(uptimeMs) +
             ",\"led\":" + (ledState ? "1" : "0");
