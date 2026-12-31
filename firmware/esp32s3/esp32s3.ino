@@ -27,12 +27,26 @@
 #define WIFI_PASS "YOUR_WIFI_PASSWORD"
 #endif
 
+// UART 受信テスト有効化フラグ: 1 = Serial1 (921600 8N1) で同時受信テスト, 0 = 無効
+#ifndef VISION_IF_UART
+#define VISION_IF_UART 1
+#endif
+
 constexpr int I2C_SDA_PIN = 8;
 constexpr int I2C_SCL_PIN = 9;
 constexpr uint8_t VISION_I2C_ADDR = 0x62;
 constexpr uint32_t I2C_CLOCK_HZ = 100000UL;
 constexpr uint16_t I2C_TIMEOUT_MS = 1000;
 constexpr bool ENABLE_FULL_I2C_SCAN = false;
+
+// GPIO8/9 (I2C), GPIO43/44 (UART0/Serial), GPIO19/20 (USB), GPIO26-37 (Flash/PSRAM), GPIO0/3/45/46 (Strapping) を回避
+constexpr int VISION_UART_RX_PIN = 18; // ESP32-S3 RX1 <- Grove Vision AI V2 TX
+constexpr int VISION_UART_TX_PIN = 17; // ESP32-S3 TX1 -> Grove Vision AI V2 RX
+constexpr uint32_t VISION_UART_BAUD = 921600UL;
+constexpr size_t VISION_UART_RX_BUF_SIZE = 2048;
+constexpr size_t VISION_UART_LINE_MAX = 512;
+constexpr size_t VISION_UART_MAX_BYTES_PER_LOOP = 512;
+constexpr unsigned long VISION_UART_LOG_INTERVAL_MS = 1000UL;
 
 #ifdef LED_BUILTIN
 constexpr int LED_PIN = LED_BUILTIN;
@@ -103,6 +117,21 @@ unsigned long sscmaInvokeAttempts = 0;
 unsigned long sscmaInvokeOkCount = 0;
 unsigned long sscmaLastInvokeMs = 0;
 unsigned long sscmaInvokeBackoffMs = SSCMA_INVOKE_MIN_COOLDOWN_MS;
+
+#if VISION_IF_UART
+String uartLineBuf = "";
+unsigned long uartRxBytes = 0;
+unsigned long uartLineCount = 0;
+unsigned long uartDropCount = 0;
+unsigned long uartLastRxMs = 0;
+unsigned long uartInvokePassCount = 0;
+unsigned long uartLastInvokePassMs = 0;
+bool uartHasPersonScore = false;
+float uartLastPersonScore = 0.0f;
+unsigned long uartPersonScoreCount = 0;
+String uartLastLine = "";
+unsigned long uartLastLogMs = 0;
+#endif
 
 String logRing[LOG_RING_SIZE];
 size_t logHead = 0;
@@ -276,6 +305,21 @@ const char* sscmaErrName(int err) {
   }
 }
 
+String jsonEscape(const String& src) {
+  String out;
+  out.reserve(src.length() + 8);
+  for (size_t i = 0; i < src.length(); i++) {
+    char c = src[i];
+    if (c == '\\') out += "\\\\";
+    else if (c == '"') out += "\\\"";
+    else if (c == '\n') out += "\\n";
+    else if (c == '\r') out += "\\r";
+    else if (c == '\t') out += "\\t";
+    else if (static_cast<unsigned char>(c) >= 0x20) out += c;
+  }
+  return out;
+}
+
 String buildStatusJson() {
   unsigned long uptimeMs = millis();
   unsigned long sinceRecoveryMs = (recoveryCount > 0) ? (uptimeMs - lastI2cRecoveryMs) : 0;
@@ -314,6 +358,23 @@ String buildStatusJson() {
   json += ",\"recovery_cnt\":" + String(recoveryCount);
   json += ",\"recovery_trigger\":\"" + lastRecoveryTrigger + "\"";
   json += ",\"since_recovery_ms\":" + String(sinceRecoveryMs);
+#if VISION_IF_UART
+  json += ",\"uart_enabled\":true";
+  json += ",\"uart_rx_pin\":" + String(VISION_UART_RX_PIN);
+  json += ",\"uart_tx_pin\":" + String(VISION_UART_TX_PIN);
+  json += ",\"uart_baud\":" + String(VISION_UART_BAUD);
+  json += ",\"uart_rx_bytes\":" + String(uartRxBytes);
+  json += ",\"uart_line_count\":" + String(uartLineCount);
+  json += ",\"uart_drop_count\":" + String(uartDropCount);
+  json += ",\"uart_last_rx_ms\":" + String(uartLastRxMs);
+  json += ",\"uart_invoke_pass_cnt\":" + String(uartInvokePassCount);
+  json += ",\"uart_last_invoke_pass_ms\":" + String(uartLastInvokePassMs);
+  json += ",\"uart_person_score\":" + (uartHasPersonScore ? String(uartLastPersonScore, 3) : String("null"));
+  json += ",\"uart_person_score_cnt\":" + String(uartPersonScoreCount);
+  json += ",\"uart_last_line\":\"" + jsonEscape(uartLastLine) + "\"";
+#else
+  json += ",\"uart_enabled\":false";
+#endif
   json += ",\"uptime_ms\":" + String(uptimeMs);
   json += ",\"log_count\":" + String(logCount);
   json += "}";
@@ -605,6 +666,107 @@ bool tryInitSscma(const char* reason, bool bypassCooldown = false) {
 #endif
 }
 
+#if VISION_IF_UART
+bool extractFloatAfterToken(const String& line, const char* token, float& outVal) {
+  String lowerLine = line;
+  lowerLine.toLowerCase();
+  String lowerToken = token;
+  lowerToken.toLowerCase();
+
+  int idx = lowerLine.indexOf(lowerToken);
+  if (idx < 0) return false;
+
+  int p = idx + lowerToken.length();
+  int len = static_cast<int>(line.length());
+  while (p < len && (line[p] == ' ' || line[p] == '\t' || line[p] == ':' || line[p] == '=' || line[p] == '"')) {
+    p++;
+  }
+  if (p >= len) return false;
+
+  const char* startPtr = line.c_str() + p;
+  char* endPtr = nullptr;
+  float val = strtof(startPtr, &endPtr);
+  if (endPtr == startPtr) return false;
+
+  outVal = val;
+  return true;
+}
+
+void parseVisionUartLine(const String& line) {
+  if (line.length() == 0) return;
+
+  uartLineCount++;
+  uartLastLine = (line.length() > 160) ? line.substring(0, 160) : line;
+
+  String lowerLine = line;
+  lowerLine.toLowerCase();
+
+  bool matchedEvent = false;
+  if (lowerLine.indexOf("invoke pass") >= 0 || lowerLine.indexOf("invoke_pass") >= 0) {
+    uartInvokePassCount++;
+    uartLastInvokePassMs = millis();
+    matchedEvent = true;
+  }
+
+  float score = 0.0f;
+  if (extractFloatAfterToken(line, "person_score", score)) {
+    uartHasPersonScore = true;
+    uartLastPersonScore = score;
+    uartPersonScoreCount++;
+    matchedEvent = true;
+  }
+
+  // TODO(17-keypoint parser): 別タブで確定した 17点キーポイント書式が入り次第、
+  // ここでキーポイント配列をパースして VMC-BornViewer- 向け JSON を生成し、
+  // sendUdpJson(...) で udpTargetIp:udpTargetPort (39540) へ送信する。
+
+  unsigned long now = millis();
+  if (matchedEvent && (uartLastLogMs == 0 || now - uartLastLogMs >= VISION_UART_LOG_INTERVAL_MS)) {
+    uartLastLogMs = now;
+    String uartJson = "{\"type\":\"uart_rx\",\"line_no\":" + String(uartLineCount) +
+                      ",\"rx_bytes\":" + String(uartRxBytes) +
+                      ",\"invoke_pass_cnt\":" + String(uartInvokePassCount) +
+                      ",\"person_score\":" + (uartHasPersonScore ? String(uartLastPersonScore, 3) : String("null")) +
+                      ",\"raw\":\"" + jsonEscape(uartLastLine) + "\"}";
+    pushLog(uartJson);
+  }
+}
+
+void setupVisionUart() {
+  uartLineBuf.reserve(VISION_UART_LINE_MAX);
+  Serial1.setRxBufferSize(VISION_UART_RX_BUF_SIZE);
+  Serial1.begin(VISION_UART_BAUD, SERIAL_8N1, VISION_UART_RX_PIN, VISION_UART_TX_PIN);
+}
+
+void pollVisionUart() {
+  size_t processed = 0;
+  while (Serial1.available() > 0 && processed < VISION_UART_MAX_BYTES_PER_LOOP) {
+    int c = Serial1.read();
+    if (c < 0) break;
+
+    processed++;
+    uartRxBytes++;
+    uartLastRxMs = millis();
+
+    char ch = static_cast<char>(c);
+    if (ch == '\r') {
+      continue;
+    }
+    if (ch == '\n') {
+      parseVisionUartLine(uartLineBuf);
+      uartLineBuf = "";
+      continue;
+    }
+    if (uartLineBuf.length() < VISION_UART_LINE_MAX) {
+      uartLineBuf += ch;
+    } else {
+      uartDropCount++;
+      uartLineBuf = "";
+    }
+  }
+}
+#endif
+
 void setup() {
   Serial.begin(115200);
   pinMode(LED_PIN, OUTPUT);
@@ -612,6 +774,9 @@ void setup() {
 
   loadConfig();
   initI2cBus();
+#if VISION_IF_UART
+  setupVisionUart();
+#endif
   setupWiFi();
   setupOTA();
   setupWebServer();
@@ -637,13 +802,22 @@ void setup() {
                     ",\"sscma_stage\":\"" + sscmaStage + "\"" +
                     ",\"sscma_last_err\":" + String(sscmaLastErr) +
                     ",\"sscma_begin_elapsed_ms\":" + String(sscmaBeginElapsedMs) +
-                    ",\"i2c_clock_hz\":" + String(i2cActiveClockHz) + "}";
+                    ",\"i2c_clock_hz\":" + String(i2cActiveClockHz) +
+#if VISION_IF_UART
+                    ",\"uart_enabled\":true,\"uart_rx_pin\":" + String(VISION_UART_RX_PIN) +
+                    ",\"uart_tx_pin\":" + String(VISION_UART_TX_PIN) +
+                    ",\"uart_baud\":" + String(VISION_UART_BAUD) +
+#endif
+                    "}";
   sendUdpJson(bootJson);
 }
 
 void loop() {
   ArduinoOTA.handle();
   server.handleClient();
+#if VISION_IF_UART
+  pollVisionUart();
+#endif
 
   if (WiFi.status() != WL_CONNECTED) {
     unsigned long now = millis();
@@ -801,6 +975,13 @@ void loop() {
               ",\"classes\":" + String(classesCount) +
               ",\"keypoints\":" + String(keypointsCount);
     }
+#endif
+
+#if VISION_IF_UART
+    json += ",\"uart_rx_bytes\":" + String(uartRxBytes) +
+            ",\"uart_line_count\":" + String(uartLineCount) +
+            ",\"uart_invoke_pass_cnt\":" + String(uartInvokePassCount) +
+            ",\"uart_person_score\":" + (uartHasPersonScore ? String(uartLastPersonScore, 3) : String("null"));
 #endif
 
     json += ",\"recovered\":" + String(recovered ? "true" : "false") +
