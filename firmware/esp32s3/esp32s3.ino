@@ -5,10 +5,16 @@
 #include <Wire.h>
 #include <WebServer.h>
 #include <Preferences.h>
-
-// Seeed_Arduino_SSCMA を無条件で有効化（未配置時はサイレントに disabled へ落とさずコンパイルエラーにする）
-#define USE_SSCMA_LIBRARY 1
+#include <ArduinoJson.h>
 #include <Seeed_Arduino_SSCMA.h>
+#include <math.h>
+
+#define USE_SSCMA_LIBRARY 1
+
+// UART 受信テスト有効化フラグ: 0 = 無効（I2C 0x62 運用既定）, 1 = Serial1 (GPIO18/17) 有効
+#ifndef VISION_IF_UART
+#define VISION_IF_UART 0
+#endif
 
 // ============================================================================
 // Wi-Fi 認証情報の設定（ビルド時マクロ / 別ヘッダでの分離を維持）
@@ -27,11 +33,6 @@
 #define WIFI_PASS "YOUR_WIFI_PASSWORD"
 #endif
 
-// UART 受信テスト有効化フラグ: 1 = Serial1 (921600 8N1) で同時受信テスト, 0 = 無効
-#ifndef VISION_IF_UART
-#define VISION_IF_UART 1
-#endif
-
 constexpr int I2C_SDA_PIN = 8;
 constexpr int I2C_SCL_PIN = 9;
 constexpr uint8_t VISION_I2C_ADDR = 0x62;
@@ -39,9 +40,26 @@ constexpr uint32_t I2C_CLOCK_HZ = 100000UL;
 constexpr uint16_t I2C_TIMEOUT_MS = 1000;
 constexpr bool ENABLE_FULL_I2C_SCAN = false;
 
-// GPIO8/9 (I2C), GPIO43/44 (UART0/Serial), GPIO19/20 (USB), GPIO26-37 (Flash/PSRAM), GPIO0/3/45/46 (Strapping) を回避
-constexpr int VISION_UART_RX_PIN = 18; // ESP32-S3 RX1 <- Grove Vision AI V2 TX
-constexpr int VISION_UART_TX_PIN = 17; // ESP32-S3 TX1 -> Grove Vision AI V2 RX
+// SSCMA I2C トランスポート定数 (Grove Vision AI V2: 0x62)
+constexpr uint8_t SSCMA_FEATURE_TRANSPORT = 0x10;
+constexpr uint8_t SSCMA_CMD_READ = 0x01;
+constexpr uint8_t SSCMA_CMD_WRITE = 0x02;
+constexpr uint8_t SSCMA_CMD_AVAILABLE = 0x03;
+constexpr size_t SSCMA_I2C_CHUNK_BYTES = 64;
+constexpr size_t SSCMA_I2C_READ_BUDGET_PER_LOOP = 256;
+constexpr size_t SSCMA_RX_LINE_MAX = 4096;
+
+constexpr unsigned long SSCMA_I2C_POLL_MS = 15UL;
+constexpr unsigned long SSCMA_CMD_TIMEOUT_MS = 2500UL;
+constexpr unsigned long SSCMA_STREAM_STALE_MS = 5000UL;
+constexpr unsigned long SSCMA_BACKOFF_MS = 2000UL;
+constexpr unsigned long POSE_UDP_MIN_INTERVAL_MS = 33UL; // 最大 ~30Hz にレート制限
+constexpr int KPT_MIN_SCORE = 30;
+constexpr unsigned long KPT_HOLD_MAX_MS = 400UL;
+
+// UART1 オプション設定 (VISION_IF_UART == 1 時のみ使用)
+constexpr int VISION_UART_RX_PIN = 18;
+constexpr int VISION_UART_TX_PIN = 17;
 constexpr uint32_t VISION_UART_BAUD = 921600UL;
 constexpr size_t VISION_UART_RX_BUF_SIZE = 2048;
 constexpr size_t VISION_UART_LINE_MAX = 512;
@@ -64,15 +82,40 @@ constexpr const char* OTA_HOSTNAME = "esp32s3-ota";
 constexpr unsigned long WIFI_RETRY_INTERVAL_MS = 10000UL;
 constexpr unsigned long I2C_RECOVERY_COOLDOWN_MS = 5000UL;
 constexpr uint8_t I2C_FAIL_THRESHOLD = 5;
-constexpr unsigned long SSCMA_BEGIN_COOLDOWN_MS = 10000UL;
-constexpr uint8_t SSCMA_RETRY_OK_STREAK = 3;
-constexpr unsigned long SSCMA_POST_BEGIN_WAIT_MS = 800UL;
-constexpr unsigned long SSCMA_INVOKE_MIN_COOLDOWN_MS = 1000UL;
-constexpr unsigned long SSCMA_INVOKE_MAX_BACKOFF_MS = 8000UL;
-constexpr uint8_t SSCMA_INVOKE_RECOVERY_THRESHOLD = 10;
 
 constexpr size_t LOG_RING_SIZE = 64;
 constexpr const char* PREF_NAMESPACE = "ota_cfg";
+
+enum SscmaState : uint8_t {
+  SSCMA_WAIT_I2C = 0,
+  SSCMA_SEND_MODEL,
+  SSCMA_WAIT_MODEL_ACK,
+  SSCMA_SEND_INVOKE,
+  SSCMA_STREAMING,
+  SSCMA_BACKOFF
+};
+
+struct Keypoint2D {
+  float x;      // 0..resW
+  float y;      // 0..resH
+  float nx;     // 0..1
+  float ny;     // 0..1
+  float cx;     // -1..+1 (center origin)
+  float cy;     // -1..+1 (center origin, Y-up)
+  int score;    // 0..100
+  bool valid;
+  unsigned long lastValidMs;
+};
+
+struct BoneRot {
+  const char* name;
+  float deg;
+  float qx;
+  float qy;
+  float qz;
+  float qw;
+  bool valid;
+};
 
 WiFiUDP udp;
 WebServer server(80);
@@ -90,33 +133,41 @@ String lastRecoveryTrigger = "none";
 unsigned long frameSeq = 0;
 unsigned long consecutiveOkCount = 0;
 uint8_t consecutiveI2cFailures = 0;
-uint8_t consecutiveI2cOkForSscma = 0;
-uint8_t consecutiveInvokeFailures = 0;
 uint8_t lastI2cErr = 0;
 bool lastProbeOk = false;
 bool ledState = false;
 bool visionReady = false;
-bool scan0x28 = false;
 bool scan0x62 = false;
-bool scan0x79 = false;
 
+// SSCMA 状態機械・テレメトリ
+SscmaState sscmaState = SSCMA_WAIT_I2C;
+unsigned long sscmaStateChangedMs = 0;
+unsigned long sscmaLastI2cPollMs = 0;
+unsigned long sscmaLastEventMs = 0;
 unsigned long sscmaBeginAttempts = 0;
 bool sscmaLastResult = false;
 int sscmaLastErr = 0;
-String sscmaStage = USE_SSCMA_LIBRARY ? "not_started" : "disabled";
+String sscmaStage = "wait_i2c";
 unsigned long sscmaLastAttemptMs = 0;
-unsigned long sscmaBeginElapsedMs = 0;
-String sscmaRetryReason = "none";
-uint8_t sscmaDiagTxErr = 255;
-int sscmaDiagAvailGot = 0;
-int sscmaDiagAvailVal = -1;
-String sscmaDiagRawHex = "";
-uint32_t i2cActiveClockHz = I2C_CLOCK_HZ;
-unsigned long sscmaReadyAtMs = 0;
 unsigned long sscmaInvokeAttempts = 0;
 unsigned long sscmaInvokeOkCount = 0;
 unsigned long sscmaLastInvokeMs = 0;
-unsigned long sscmaInvokeBackoffMs = SSCMA_INVOKE_MIN_COOLDOWN_MS;
+unsigned long sscmaJsonErrCount = 0;
+unsigned long sscmaEmptyKptCount = 0;
+unsigned long poseTxCount = 0;
+unsigned long lastPoseTxMs = 0;
+uint32_t i2cActiveClockHz = I2C_CLOCK_HZ;
+
+String sscmaRxBuf = "";
+int sscmaPerf[3] = {0, 0, 0};
+int sscmaRes[2] = {240, 240};
+int sscmaLastBoxCount = 0;
+int sscmaLastKptPersonCount = 0;
+int sscmaLastValidKptCount = 0;
+int sscmaLastPersonScore = 0;
+
+Keypoint2D kpts[17];
+BoneRot bones[11];
 
 #if VISION_IF_UART
 String uartLineBuf = "";
@@ -137,19 +188,30 @@ String logRing[LOG_RING_SIZE];
 size_t logHead = 0;
 size_t logCount = 0;
 
-#if USE_SSCMA_LIBRARY
-SSCMA AI;
-bool sscmaInitialized = false;
-#else
-bool sscmaInitialized = false;
-#endif
-
 void pushLog(const String& entry) {
   logRing[logHead] = entry;
   logHead = (logHead + 1) % LOG_RING_SIZE;
   if (logCount < LOG_RING_SIZE) {
     logCount++;
   }
+}
+
+const char* sscmaStateName(SscmaState st) {
+  switch (st) {
+    case SSCMA_WAIT_I2C: return "wait_i2c";
+    case SSCMA_SEND_MODEL: return "send_model";
+    case SSCMA_WAIT_MODEL_ACK: return "wait_model_ack";
+    case SSCMA_SEND_INVOKE: return "send_invoke";
+    case SSCMA_STREAMING: return "streaming";
+    case SSCMA_BACKOFF: return "backoff";
+    default: return "unknown";
+  }
+}
+
+void setSscmaState(SscmaState nextState, const char* stageLabel) {
+  sscmaState = nextState;
+  sscmaStateChangedMs = millis();
+  sscmaStage = stageLabel;
 }
 
 void loadConfig() {
@@ -192,9 +254,9 @@ void initI2cBus() {
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
   Wire.setClock(I2C_CLOCK_HZ);
   Wire.setTimeOut(I2C_TIMEOUT_MS);
+  i2cActiveClockHz = Wire.getClock();
 }
 
-// SDA が Low に張り付いたスレーブを解放するため SCL に最大9クロック送出し、Wire を再初期化する
 bool recoverI2cBus(const char* triggerSource) {
   unsigned long now = millis();
   if (now - lastI2cRecoveryMs < I2C_RECOVERY_COOLDOWN_MS) {
@@ -221,7 +283,6 @@ bool recoverI2cBus(const char* triggerSource) {
     delayMicroseconds(5);
   }
 
-  // STOP コンディション相当の解放
   pinMode(I2C_SDA_PIN, OUTPUT);
   digitalWrite(I2C_SDA_PIN, LOW);
   delayMicroseconds(5);
@@ -231,53 +292,105 @@ bool recoverI2cBus(const char* triggerSource) {
   delayMicroseconds(5);
 
   initI2cBus();
-
-#if USE_SSCMA_LIBRARY
-  sscmaInitialized = false;
-  consecutiveInvokeFailures = 0;
-#endif
+  sscmaRxBuf = "";
+  setSscmaState(SSCMA_WAIT_I2C, "wait_i2c");
   return true;
 }
 
-void updateI2cScan() {
-  if (!ENABLE_FULL_I2C_SCAN) {
-    scan0x62 = probeAddress(VISION_I2C_ADDR);
-    return;
-  }
-  scan0x28 = probeAddress(0x28);
-  scan0x62 = probeAddress(0x62);
-  scan0x79 = probeAddress(0x79);
-}
-
-bool waitForVisionReady(unsigned long timeoutMs = 8000UL) {
+bool waitForVisionReady(unsigned long timeoutMs = 5000UL) {
   unsigned long start = millis();
   while (millis() - start < timeoutMs) {
     if (probeAddress(VISION_I2C_ADDR)) {
-      delay(150);
+      delay(100);
       if (probeAddress(VISION_I2C_ADDR)) {
         return true;
       }
     }
     ArduinoOTA.handle();
-    delay(200);
+    delay(150);
   }
   return false;
 }
 
-bool readVisionRaw(uint8_t* outBuf, size_t len, size_t& outRead) {
-  outRead = 0;
-  if (!probeAddress(VISION_I2C_ADDR)) {
-    return false;
+// ============================================================================
+// SSCMA I2C トランスポート (0x62 / FEATURE_TRANSPORT=0x10)
+// ============================================================================
+bool sscmaI2cWriteCmd(const char* cmd) {
+  size_t len = strlen(cmd);
+  size_t offset = 0;
+  while (offset < len) {
+    size_t chunk = len - offset;
+    if (chunk > SSCMA_I2C_CHUNK_BYTES) chunk = SSCMA_I2C_CHUNK_BYTES;
+
+    Wire.beginTransmission(VISION_I2C_ADDR);
+    Wire.write(SSCMA_FEATURE_TRANSPORT);
+    Wire.write(SSCMA_CMD_WRITE);
+    Wire.write(static_cast<uint8_t>(chunk >> 8));
+    Wire.write(static_cast<uint8_t>(chunk & 0xFF));
+    Wire.write(reinterpret_cast<const uint8_t*>(cmd + offset), chunk);
+    Wire.write(static_cast<uint8_t>(0));
+    Wire.write(static_cast<uint8_t>(0));
+    uint8_t err = Wire.endTransmission(true);
+    lastI2cErr = err;
+    if (err != 0) {
+      return false;
+    }
+    offset += chunk;
+    delay(2);
   }
-  size_t got = Wire.requestFrom(VISION_I2C_ADDR, static_cast<uint8_t>(len));
-  while (Wire.available() && outRead < len) {
-    outBuf[outRead++] = static_cast<uint8_t>(Wire.read());
-  }
-  return got > 0;
+  return true;
 }
 
-void sendUdpJson(const String& json) {
-  pushLog(json);
+int sscmaI2cAvailable() {
+  Wire.beginTransmission(VISION_I2C_ADDR);
+  Wire.write(SSCMA_FEATURE_TRANSPORT);
+  Wire.write(SSCMA_CMD_AVAILABLE);
+  Wire.write(static_cast<uint8_t>(0));
+  Wire.write(static_cast<uint8_t>(0));
+  Wire.write(static_cast<uint8_t>(0));
+  Wire.write(static_cast<uint8_t>(0));
+  uint8_t err = Wire.endTransmission(true);
+  lastI2cErr = err;
+  if (err != 0) {
+    return -1;
+  }
+  delay(2);
+  int got = Wire.requestFrom(VISION_I2C_ADDR, static_cast<uint8_t>(2));
+  if (got < 2) {
+    return 0;
+  }
+  uint8_t hi = static_cast<uint8_t>(Wire.read());
+  uint8_t lo = static_cast<uint8_t>(Wire.read());
+  return (static_cast<int>(hi) << 8) | lo;
+}
+
+int sscmaI2cReadChunk(uint8_t* outBuf, size_t maxLen) {
+  if (maxLen > SSCMA_I2C_CHUNK_BYTES) maxLen = SSCMA_I2C_CHUNK_BYTES;
+  Wire.beginTransmission(VISION_I2C_ADDR);
+  Wire.write(SSCMA_FEATURE_TRANSPORT);
+  Wire.write(SSCMA_CMD_READ);
+  Wire.write(static_cast<uint8_t>(maxLen >> 8));
+  Wire.write(static_cast<uint8_t>(maxLen & 0xFF));
+  Wire.write(static_cast<uint8_t>(0));
+  Wire.write(static_cast<uint8_t>(0));
+  uint8_t err = Wire.endTransmission(true);
+  lastI2cErr = err;
+  if (err != 0) {
+    return -1;
+  }
+  delay(2);
+  int got = Wire.requestFrom(VISION_I2C_ADDR, static_cast<uint8_t>(maxLen));
+  int idx = 0;
+  while (Wire.available() && idx < got) {
+    outBuf[idx++] = static_cast<uint8_t>(Wire.read());
+  }
+  return idx;
+}
+
+void sendUdpJson(const String& json, bool recordRing = true) {
+  if (recordRing) {
+    pushLog(json);
+  }
   if (WiFi.status() != WL_CONNECTED) {
     return;
   }
@@ -286,25 +399,409 @@ void sendUdpJson(const String& json) {
   udp.endPacket();
 }
 
-const char* sscmaErrName(int err) {
-  switch (err) {
-    case CMD_OK: return "CMD_OK";
-    case CMD_AGAIN: return "CMD_AGAIN";
-    case CMD_ELOG: return "CMD_ELOG";
-    case CMD_ETIMEDOUT: return "CMD_ETIMEDOUT";
-    case CMD_EIO: return "CMD_EIO";
-    case CMD_EINVAL: return "CMD_EINVAL";
-    case CMD_ENOMEM: return "CMD_ENOMEM";
-    case CMD_EBUSY: return "CMD_EBUSY";
-    case CMD_ENOTSUP: return "CMD_ENOTSUP";
-    case CMD_EPERM: return "CMD_EPERM";
-    case CMD_EUNKNOWN: return "CMD_EUNKNOWN";
-    case -1: return "BEGIN_FAILED";
-    case -2: return "DISABLED";
-    default: return "UNKNOWN";
+// ============================================================================
+// 17点 COCO キーポイント正規化・ボーン回転算出・UDP 送信
+// ============================================================================
+void initPoseBuffers() {
+  unsigned long now = millis();
+  for (int i = 0; i < 17; i++) {
+    kpts[i] = {120.0f, 120.0f, 0.5f, 0.5f, 0.0f, 0.0f, 0, false, now};
+  }
+  const char* names[11] = {
+    "Hips", "Spine", "Head",
+    "LeftUpperArm", "LeftLowerArm",
+    "RightUpperArm", "RightLowerArm",
+    "LeftUpperLeg", "LeftLowerLeg",
+    "RightUpperLeg", "RightLowerLeg"
+  };
+  for (int i = 0; i < 11; i++) {
+    bones[i] = {names[i], 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, false};
   }
 }
 
+void setBoneFromVector(int idx, const char* name, float dx, float dy, float refDeg, bool valid) {
+  bones[idx].name = name;
+  bones[idx].valid = valid;
+  if (!valid || (fabsf(dx) < 1e-4f && fabsf(dy) < 1e-4f)) {
+    bones[idx].deg = 0.0f;
+    bones[idx].qx = 0.0f;
+    bones[idx].qy = 0.0f;
+    bones[idx].qz = 0.0f;
+    bones[idx].qw = 1.0f;
+    return;
+  }
+  float angleRad = atan2f(dy, dx);
+  float angleDeg = angleRad * 57.2957795f - refDeg;
+  while (angleDeg > 180.0f) angleDeg -= 360.0f;
+  while (angleDeg < -180.0f) angleDeg += 360.0f;
+  float halfRad = (angleDeg * 0.0174532925f) * 0.5f;
+  bones[idx].deg = angleDeg;
+  bones[idx].qx = 0.0f;
+  bones[idx].qy = 0.0f;
+  bones[idx].qz = sinf(halfRad);
+  bones[idx].qw = cosf(halfRad);
+}
+
+void computeBonesFromKeypoints() {
+  // 0:Hips (11->12 tilt)
+  if (kpts[11].valid && kpts[12].valid) {
+    setBoneFromVector(0, "Hips", kpts[12].cx - kpts[11].cx, kpts[12].cy - kpts[11].cy, 0.0f, true);
+  } else {
+    setBoneFromVector(0, "Hips", 0, 0, 0, false);
+  }
+
+  // 1:Spine (hip center -> shoulder center, vertical ref = +90deg in Y-up)
+  bool hasHipMid = kpts[11].valid && kpts[12].valid;
+  bool hasShMid = kpts[5].valid && kpts[6].valid;
+  float hipCx = hasHipMid ? (kpts[11].cx + kpts[12].cx) * 0.5f : 0.0f;
+  float hipCy = hasHipMid ? (kpts[11].cy + kpts[12].cy) * 0.5f : 0.0f;
+  float shCx = hasShMid ? (kpts[5].cx + kpts[6].cx) * 0.5f : 0.0f;
+  float shCy = hasShMid ? (kpts[5].cy + kpts[6].cy) * 0.5f : 0.0f;
+  setBoneFromVector(1, "Spine", shCx - hipCx, shCy - hipCy, 90.0f, hasHipMid && hasShMid);
+
+  // 2:Head (shoulder center -> nose(0))
+  setBoneFromVector(2, "Head", kpts[0].cx - shCx, kpts[0].cy - shCy, 90.0f, hasShMid && kpts[0].valid);
+
+  // 3,4: LeftUpperArm (5->7), LeftLowerArm (7->9)
+  setBoneFromVector(3, "LeftUpperArm", kpts[7].cx - kpts[5].cx, kpts[7].cy - kpts[5].cy, -90.0f, kpts[5].valid && kpts[7].valid);
+  setBoneFromVector(4, "LeftLowerArm", kpts[9].cx - kpts[7].cx, kpts[9].cy - kpts[7].cy, -90.0f, kpts[7].valid && kpts[9].valid);
+
+  // 5,6: RightUpperArm (6->8), RightLowerArm (8->10)
+  setBoneFromVector(5, "RightUpperArm", kpts[8].cx - kpts[6].cx, kpts[8].cy - kpts[6].cy, -90.0f, kpts[6].valid && kpts[8].valid);
+  setBoneFromVector(6, "RightLowerArm", kpts[10].cx - kpts[8].cx, kpts[10].cy - kpts[8].cy, -90.0f, kpts[8].valid && kpts[10].valid);
+
+  // 7,8: LeftUpperLeg (11->13), LeftLowerLeg (13->15)
+  setBoneFromVector(7, "LeftUpperLeg", kpts[13].cx - kpts[11].cx, kpts[13].cy - kpts[11].cy, -90.0f, kpts[11].valid && kpts[13].valid);
+  setBoneFromVector(8, "LeftLowerLeg", kpts[15].cx - kpts[13].cx, kpts[15].cy - kpts[13].cy, -90.0f, kpts[13].valid && kpts[15].valid);
+
+  // 9,10: RightUpperLeg (12->14), RightLowerLeg (14->16)
+  setBoneFromVector(9, "RightUpperLeg", kpts[14].cx - kpts[12].cx, kpts[14].cy - kpts[12].cy, -90.0f, kpts[12].valid && kpts[14].valid);
+  setBoneFromVector(10, "RightLowerLeg", kpts[16].cx - kpts[14].cx, kpts[16].cy - kpts[14].cy, -90.0f, kpts[14].valid && kpts[16].valid);
+}
+
+void sendPoseUdpFrame(int validCount) {
+  unsigned long now = millis();
+  if (now - lastPoseTxMs < POSE_UDP_MIN_INTERVAL_MS) {
+    return;
+  }
+  lastPoseTxMs = now;
+  poseTxCount++;
+
+  bool hipsValid = kpts[11].valid && kpts[12].valid;
+  float hipsCx = hipsValid ? (kpts[11].cx + kpts[12].cx) * 0.5f : 0.0f;
+  float hipsCy = hipsValid ? (kpts[11].cy + kpts[12].cy) * 0.5f : 0.0f;
+
+  String json;
+  json.reserve(1280);
+  json = "{\"type\":\"pose_frame\",\"seq\":" + String(poseTxCount) +
+         ",\"ts_ms\":" + String(now) +
+         ",\"ok\":" + String(validCount > 0 ? "true" : "false") +
+         ",\"valid_kpts\":" + String(validCount) +
+         ",\"score\":" + String(sscmaLastPersonScore) +
+         ",\"perf\":[" + String(sscmaPerf[0]) + "," + String(sscmaPerf[1]) + "," + String(sscmaPerf[2]) + "]" +
+         ",\"res\":[" + String(sscmaRes[0]) + "," + String(sscmaRes[1]) + "]" +
+         ",\"hips\":{\"cx\":" + String(hipsCx, 3) + ",\"cy\":" + String(hipsCy, 3) + ",\"valid\":" + String(hipsValid ? "true" : "false") + "}" +
+         ",\"bones\":{";
+
+  for (int i = 0; i < 11; i++) {
+    if (i > 0) json += ",";
+    json += "\"" + String(bones[i].name) + "\":{\"q\":[" +
+            String(bones[i].qx, 4) + "," + String(bones[i].qy, 4) + "," +
+            String(bones[i].qz, 4) + "," + String(bones[i].qw, 4) + "],\"deg\":" +
+            String(bones[i].deg, 1) + ",\"valid\":" + String(bones[i].valid ? "true" : "false") + "}";
+  }
+
+  json += "},\"kpts\":[";
+  for (int i = 0; i < 17; i++) {
+    if (i > 0) json += ",";
+    json += "[" + String(kpts[i].nx, 3) + "," + String(kpts[i].ny, 3) + "," +
+            String(kpts[i].score) + "," + String(kpts[i].valid ? 1 : 0) + "]";
+  }
+  json += "]}";
+
+  // pose_frame は高頻度のためリングバッファには記録せず UDP のみ送信（診断は vision_probe / sscma_event で記録）
+  sendUdpJson(json, false);
+}
+
+void handleSscmaJsonLine(const String& line) {
+  if (line.length() == 0 || line[0] != '{') {
+    return;
+  }
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, line);
+  if (err) {
+    sscmaJsonErrCount++;
+    return;
+  }
+
+  int type = doc["type"] | -1;
+  const char* name = doc["name"] | "";
+  int code = doc["code"] | -1;
+
+  if (type == 0) {
+    if (strcmp(name, "MODEL") == 0 && sscmaState == SSCMA_WAIT_MODEL_ACK) {
+      if (code == 0) {
+        sscmaLastErr = 0;
+        sscmaLastResult = true;
+        setSscmaState(SSCMA_SEND_INVOKE, "send_invoke");
+      } else {
+        sscmaLastErr = code;
+        sscmaLastResult = false;
+        setSscmaState(SSCMA_BACKOFF, "model_err");
+      }
+      return;
+    }
+    if (strcmp(name, "INVOKE") == 0) {
+      if (code == 0) {
+        sscmaLastErr = 0;
+        sscmaLastResult = true;
+        sscmaLastEventMs = millis();
+        setSscmaState(SSCMA_STREAMING, "streaming");
+      } else {
+        sscmaLastErr = code;
+        sscmaLastResult = false;
+        setSscmaState(SSCMA_BACKOFF, "invoke_cmd_err");
+      }
+      return;
+    }
+  }
+
+  if (type == 1 && strcmp(name, "INVOKE") == 0) {
+    sscmaLastEventMs = millis();
+    sscmaLastInvokeMs = sscmaLastEventMs;
+    sscmaInvokeAttempts++;
+
+    if (code != 0) {
+      sscmaLastErr = code;
+      sscmaLastResult = false;
+      sscmaStage = "invoke_err";
+      return;
+    }
+
+    sscmaLastErr = 0;
+    sscmaLastResult = true;
+    sscmaInvokeOkCount++;
+    sscmaStage = "streaming_ok";
+
+    JsonObject data = doc["data"].as<JsonObject>();
+    JsonArray perf = data["perf"].as<JsonArray>();
+    if (!perf.isNull() && perf.size() >= 3) {
+      sscmaPerf[0] = perf[0] | 0;
+      sscmaPerf[1] = perf[1] | 0;
+      sscmaPerf[2] = perf[2] | 0;
+    }
+
+    JsonArray resArr = data["resolution"].as<JsonArray>();
+    if (!resArr.isNull() && resArr.size() >= 2) {
+      int rw = resArr[0] | 240;
+      int rh = resArr[1] | 240;
+      if (rw > 0) sscmaRes[0] = rw;
+      if (rh > 0) sscmaRes[1] = rh;
+    }
+
+    JsonArray boxes = data["boxes"].as<JsonArray>();
+    sscmaLastBoxCount = boxes.isNull() ? 0 : static_cast<int>(boxes.size());
+
+    int bestIdx = 0;
+    int bestScore = -1;
+    if (!boxes.isNull()) {
+      for (int i = 0; i < static_cast<int>(boxes.size()); i++) {
+        JsonArray b = boxes[i].as<JsonArray>();
+        int sc = (!b.isNull() && b.size() >= 5) ? (b[4] | 0) : 0;
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestIdx = i;
+        }
+      }
+    }
+    sscmaLastPersonScore = (bestScore >= 0) ? bestScore : 0;
+
+    JsonArray allKpts = data["keypoints"].as<JsonArray>();
+    sscmaLastKptPersonCount = allKpts.isNull() ? 0 : static_cast<int>(allKpts.size());
+    if (allKpts.isNull() || allKpts.size() == 0) {
+      sscmaEmptyKptCount++;
+      sscmaLastValidKptCount = 0;
+      return;
+    }
+
+    if (bestIdx >= static_cast<int>(allKpts.size())) {
+      bestIdx = 0;
+    }
+    JsonArray personKpts = allKpts[bestIdx].as<JsonArray>();
+    if (personKpts.isNull() || personKpts.size() == 0) {
+      sscmaEmptyKptCount++;
+      sscmaLastValidKptCount = 0;
+      return;
+    }
+
+    unsigned long now = millis();
+    float resW = static_cast<float>(sscmaRes[0]);
+    float resH = static_cast<float>(sscmaRes[1]);
+    bool seen[17] = {false};
+
+    for (size_t i = 0; i < personKpts.size(); i++) {
+      JsonArray kp = personKpts[i].as<JsonArray>();
+      if (kp.isNull() || kp.size() < 4) continue;
+      int id = kp[3] | -1;
+      if (id < 0 || id >= 17) continue;
+
+      float rawX = kp[0] | 0.0f;
+      float rawY = kp[1] | 0.0f;
+      int sc = kp[2] | 0;
+
+      if (rawX < 0.0f) rawX = 0.0f;
+      if (rawX > resW) rawX = resW;
+      if (rawY < 0.0f) rawY = 0.0f;
+      if (rawY > resH) rawY = resH;
+
+      seen[id] = true;
+      if (sc >= KPT_MIN_SCORE) {
+        kpts[id].x = rawX;
+        kpts[id].y = rawY;
+        kpts[id].nx = rawX / resW;
+        kpts[id].ny = rawY / resH;
+        kpts[id].cx = (rawX - resW * 0.5f) / (resW * 0.5f);
+        kpts[id].cy = (resH * 0.5f - rawY) / (resH * 0.5f);
+        kpts[id].score = sc;
+        kpts[id].valid = true;
+        kpts[id].lastValidMs = now;
+      } else {
+        // 低 score 時は短時間のみ直前値を保持、超過時は無効化
+        if (now - kpts[id].lastValidMs > KPT_HOLD_MAX_MS) {
+          kpts[id].valid = false;
+          kpts[id].score = sc;
+        }
+      }
+    }
+
+    int validCnt = 0;
+    for (int id = 0; id < 17; id++) {
+      if (!seen[id] && (now - kpts[id].lastValidMs > KPT_HOLD_MAX_MS)) {
+        kpts[id].valid = false;
+        kpts[id].score = 0;
+      }
+      if (kpts[id].valid) validCnt++;
+    }
+    sscmaLastValidKptCount = validCnt;
+
+    computeBonesFromKeypoints();
+    sendPoseUdpFrame(validCnt);
+  }
+}
+
+void pumpSscmaI2cInput() {
+  int avail = sscmaI2cAvailable();
+  if (avail <= 0) {
+    return;
+  }
+
+  size_t toRead = static_cast<size_t>(avail);
+  if (toRead > SSCMA_I2C_READ_BUDGET_PER_LOOP) {
+    toRead = SSCMA_I2C_READ_BUDGET_PER_LOOP;
+  }
+
+  uint8_t buf[SSCMA_I2C_CHUNK_BYTES];
+  size_t readTotal = 0;
+  while (readTotal < toRead) {
+    size_t req = toRead - readTotal;
+    if (req > SSCMA_I2C_CHUNK_BYTES) req = SSCMA_I2C_CHUNK_BYTES;
+    int got = sscmaI2cReadChunk(buf, req);
+    if (got <= 0) break;
+    readTotal += static_cast<size_t>(got);
+
+    for (int i = 0; i < got; i++) {
+      char ch = static_cast<char>(buf[i]);
+      if (ch == '\r') continue;
+      if (ch == '\n') {
+        handleSscmaJsonLine(sscmaRxBuf);
+        sscmaRxBuf = "";
+      } else if (sscmaRxBuf.length() < SSCMA_RX_LINE_MAX) {
+        sscmaRxBuf += ch;
+      } else {
+        sscmaJsonErrCount++;
+        sscmaRxBuf = "";
+      }
+    }
+  }
+}
+
+void stepSscmaStateMachine() {
+  unsigned long now = millis();
+  if (now - sscmaLastI2cPollMs < SSCMA_I2C_POLL_MS) {
+    return;
+  }
+  sscmaLastI2cPollMs = now;
+
+  switch (sscmaState) {
+    case SSCMA_WAIT_I2C: {
+      uint8_t err = probeError(VISION_I2C_ADDR);
+      lastI2cErr = err;
+      scan0x62 = (err == 0);
+      if (err == 0) {
+        consecutiveI2cFailures = 0;
+        setSscmaState(SSCMA_SEND_MODEL, "send_model");
+      }
+      break;
+    }
+
+    case SSCMA_SEND_MODEL: {
+      sscmaBeginAttempts++;
+      sscmaLastAttemptMs = now;
+      if (sscmaI2cWriteCmd("AT+MODEL=1\r\n")) {
+        setSscmaState(SSCMA_WAIT_MODEL_ACK, "wait_model_ack");
+      } else {
+        sscmaLastResult = false;
+        sscmaLastErr = -1;
+        setSscmaState(SSCMA_BACKOFF, "model_tx_err");
+      }
+      break;
+    }
+
+    case SSCMA_WAIT_MODEL_ACK: {
+      pumpSscmaI2cInput();
+      if (sscmaState == SSCMA_WAIT_MODEL_ACK && (now - sscmaStateChangedMs >= SSCMA_CMD_TIMEOUT_MS)) {
+        sscmaLastResult = false;
+        sscmaLastErr = CMD_ETIMEDOUT;
+        setSscmaState(SSCMA_BACKOFF, "model_timeout");
+      }
+      break;
+    }
+
+    case SSCMA_SEND_INVOKE: {
+      if (sscmaI2cWriteCmd("AT+INVOKE=-1,0,1\r\n")) {
+        sscmaLastEventMs = now;
+        setSscmaState(SSCMA_STREAMING, "streaming");
+      } else {
+        sscmaLastResult = false;
+        sscmaLastErr = -1;
+        setSscmaState(SSCMA_BACKOFF, "invoke_tx_err");
+      }
+      break;
+    }
+
+    case SSCMA_STREAMING: {
+      pumpSscmaI2cInput();
+      if (now - sscmaLastEventMs >= SSCMA_STREAM_STALE_MS) {
+        sscmaLastResult = false;
+        sscmaLastErr = CMD_ETIMEDOUT;
+        setSscmaState(SSCMA_BACKOFF, "stream_stale");
+      }
+      break;
+    }
+
+    case SSCMA_BACKOFF: {
+      if (now - sscmaStateChangedMs >= SSCMA_BACKOFF_MS) {
+        setSscmaState(SSCMA_WAIT_I2C, "wait_i2c");
+      }
+      break;
+    }
+  }
+}
+
+// ============================================================================
+// WebServer / JSON API
+// ============================================================================
 String jsonEscape(const String& src) {
   String out;
   out.reserve(src.length() + 8);
@@ -323,7 +820,7 @@ String jsonEscape(const String& src) {
 String buildStatusJson() {
   unsigned long uptimeMs = millis();
   unsigned long sinceRecoveryMs = (recoveryCount > 0) ? (uptimeMs - lastI2cRecoveryMs) : 0;
-  bool sscmaActive = (USE_SSCMA_LIBRARY && sscmaInitialized);
+  bool sscmaActive = (sscmaState == SSCMA_STREAMING);
 
   String json = "{";
   json += "\"ip\":\"" + WiFi.localIP().toString() + "\"";
@@ -337,24 +834,25 @@ String buildStatusJson() {
   json += ",\"last_ok\":" + String(lastProbeOk ? "true" : "false");
   json += ",\"ok_streak\":" + String(consecutiveOkCount);
   json += ",\"sscma\":" + String(sscmaActive ? "true" : "false");
-  json += ",\"sscma_compiled\":" + String(USE_SSCMA_LIBRARY ? "true" : "false");
-  json += ",\"sscma_init\":" + String(sscmaInitialized ? "true" : "false");
+  json += ",\"sscma_compiled\":true";
+  json += ",\"sscma_state\":\"" + String(sscmaStateName(sscmaState)) + "\"";
+  json += ",\"sscma_stage\":\"" + sscmaStage + "\"";
   json += ",\"sscma_begin_attempts\":" + String(sscmaBeginAttempts);
   json += ",\"sscma_last_result\":" + String(sscmaLastResult ? "true" : "false");
   json += ",\"sscma_last_err\":" + String(sscmaLastErr);
-  json += ",\"sscma_last_err_name\":\"" + String(sscmaErrName(sscmaLastErr)) + "\"";
-  json += ",\"sscma_stage\":\"" + sscmaStage + "\"";
   json += ",\"sscma_last_attempt_ms\":" + String(sscmaLastAttemptMs);
-  json += ",\"sscma_begin_elapsed_ms\":" + String(sscmaBeginElapsedMs);
-  json += ",\"sscma_retry_reason\":\"" + sscmaRetryReason + "\"";
-  json += ",\"i2c_clock_hz\":" + String(i2cActiveClockHz);
-  json += ",\"sscma_tx_err\":" + String(sscmaDiagTxErr);
-  json += ",\"sscma_avail_got\":" + String(sscmaDiagAvailGot);
-  json += ",\"sscma_avail_val\":" + String(sscmaDiagAvailVal);
-  json += ",\"sscma_avail_raw\":\"" + sscmaDiagRawHex + "\"";
   json += ",\"sscma_invoke_attempts\":" + String(sscmaInvokeAttempts);
   json += ",\"sscma_invoke_ok_count\":" + String(sscmaInvokeOkCount);
   json += ",\"sscma_last_invoke_ms\":" + String(sscmaLastInvokeMs);
+  json += ",\"sscma_perf\":[" + String(sscmaPerf[0]) + "," + String(sscmaPerf[1]) + "," + String(sscmaPerf[2]) + "]";
+  json += ",\"sscma_boxes\":" + String(sscmaLastBoxCount);
+  json += ",\"sscma_kpt_persons\":" + String(sscmaLastKptPersonCount);
+  json += ",\"sscma_valid_kpts\":" + String(sscmaLastValidKptCount);
+  json += ",\"sscma_person_score\":" + String(sscmaLastPersonScore);
+  json += ",\"sscma_json_err\":" + String(sscmaJsonErrCount);
+  json += ",\"sscma_empty_kpts\":" + String(sscmaEmptyKptCount);
+  json += ",\"pose_tx_cnt\":" + String(poseTxCount);
+  json += ",\"i2c_clock_hz\":" + String(i2cActiveClockHz);
   json += ",\"recovery_cnt\":" + String(recoveryCount);
   json += ",\"recovery_trigger\":\"" + lastRecoveryTrigger + "\"";
   json += ",\"since_recovery_ms\":" + String(sinceRecoveryMs);
@@ -365,13 +863,8 @@ String buildStatusJson() {
   json += ",\"uart_baud\":" + String(VISION_UART_BAUD);
   json += ",\"uart_rx_bytes\":" + String(uartRxBytes);
   json += ",\"uart_line_count\":" + String(uartLineCount);
-  json += ",\"uart_drop_count\":" + String(uartDropCount);
-  json += ",\"uart_last_rx_ms\":" + String(uartLastRxMs);
   json += ",\"uart_invoke_pass_cnt\":" + String(uartInvokePassCount);
-  json += ",\"uart_last_invoke_pass_ms\":" + String(uartLastInvokePassMs);
   json += ",\"uart_person_score\":" + (uartHasPersonScore ? String(uartLastPersonScore, 3) : String("null"));
-  json += ",\"uart_person_score_cnt\":" + String(uartPersonScoreCount);
-  json += ",\"uart_last_line\":\"" + jsonEscape(uartLastLine) + "\"";
 #else
   json += ",\"uart_enabled\":false";
 #endif
@@ -387,7 +880,7 @@ void handleRoot() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ESP32-S3 OTA &amp; I2C Monitor</title>
+<title>ESP32-S3 OTA &amp; Pose Monitor</title>
 <style>
   body{font-family:system-ui,-apple-system,sans-serif;max-width:860px;margin:24px auto;padding:0 16px;background:#0f172a;color:#e2e8f0}
   h1{font-size:1.3rem;margin-bottom:12px}
@@ -405,7 +898,7 @@ void handleRoot() {
 </style>
 </head>
 <body>
-<h1>ESP32-S3 OTA &amp; I2C Telemetry</h1>
+<h1>ESP32-S3 OTA &amp; Pose Telemetry</h1>
 <div class="links">
   <a href="/api/status" target="_blank">/api/status</a>
   <a href="/api/logs" target="_blank">/api/logs</a>
@@ -581,91 +1074,6 @@ void setupOTA() {
   ArduinoOTA.begin();
 }
 
-void probeSscmaTransport() {
-  uint8_t cmd[6] = {0x10, 0x03, 0x00, 0x00, 0x00, 0x00}; // FEATURE_TRANSPORT + CMD_AVAILABLE
-  Wire.beginTransmission(VISION_I2C_ADDR);
-  Wire.write(cmd, sizeof(cmd));
-  sscmaDiagTxErr = Wire.endTransmission(true);
-  sscmaDiagAvailGot = 0;
-  sscmaDiagAvailVal = -1;
-  sscmaDiagRawHex = "";
-  if (sscmaDiagTxErr == 0) {
-    delay(4);
-    uint8_t buf[2] = {0, 0};
-    int got = Wire.requestFrom(VISION_I2C_ADDR, static_cast<uint8_t>(2));
-    while (Wire.available() && sscmaDiagAvailGot < 2) {
-      buf[sscmaDiagAvailGot++] = static_cast<uint8_t>(Wire.read());
-    }
-    if (sscmaDiagAvailGot > 0) {
-      sscmaDiagAvailVal = (static_cast<int>(buf[0]) << 8) | buf[1];
-      char hexBuf[8];
-      snprintf(hexBuf, sizeof(hexBuf), "%02X%02X", buf[0], buf[1]);
-      sscmaDiagRawHex = hexBuf;
-    } else if (got == 0) {
-      sscmaDiagRawHex = "empty";
-    }
-  }
-  i2cActiveClockHz = Wire.getClock();
-}
-
-bool tryInitSscma(const char* reason, bool bypassCooldown = false) {
-#if USE_SSCMA_LIBRARY
-  unsigned long now = millis();
-  if (!bypassCooldown && sscmaBeginAttempts > 0 && (now - sscmaLastAttemptMs < SSCMA_BEGIN_COOLDOWN_MS)) {
-    return false;
-  }
-
-  sscmaBeginAttempts++;
-  sscmaLastAttemptMs = now;
-  sscmaRetryReason = reason;
-  sscmaStage = "begin";
-
-  Wire.setClock(I2C_CLOCK_HZ);
-  Wire.setTimeOut(I2C_TIMEOUT_MS);
-  probeSscmaTransport();
-
-  unsigned long beginStart = millis();
-  bool res = AI.begin(&Wire, -1, VISION_I2C_ADDR, 4, I2C_CLOCK_HZ);
-  sscmaBeginElapsedMs = millis() - beginStart;
-
-  Wire.setClock(I2C_CLOCK_HZ);
-  Wire.setTimeOut(I2C_TIMEOUT_MS);
-  i2cActiveClockHz = Wire.getClock();
-
-  sscmaInitialized = res;
-  sscmaLastResult = res;
-  if (res) {
-    sscmaLastErr = 0;
-    sscmaStage = "ready";
-    sscmaReadyAtMs = millis();
-    sscmaInvokeBackoffMs = SSCMA_INVOKE_MIN_COOLDOWN_MS;
-    consecutiveInvokeFailures = 0;
-  } else {
-    sscmaLastErr = -1;
-    sscmaStage = "begin_failed";
-    probeSscmaTransport();
-  }
-
-  String diagJson = "{\"type\":\"sscma_diag\",\"attempt\":" + String(sscmaBeginAttempts) +
-                    ",\"reason\":\"" + sscmaRetryReason + "\"" +
-                    ",\"ok\":" + (res ? "true" : "false") +
-                    ",\"stage\":\"" + sscmaStage + "\"" +
-                    ",\"elapsed_ms\":" + String(sscmaBeginElapsedMs) +
-                    ",\"i2c_clock_hz\":" + String(i2cActiveClockHz) +
-                    ",\"tx_err\":" + String(sscmaDiagTxErr) +
-                    ",\"avail_got\":" + String(sscmaDiagAvailGot) +
-                    ",\"avail_val\":" + String(sscmaDiagAvailVal) +
-                    ",\"avail_raw\":\"" + sscmaDiagRawHex + "\"}";
-  pushLog(diagJson);
-  return res;
-#else
-  sscmaStage = "disabled";
-  sscmaLastResult = false;
-  sscmaLastErr = -2;
-  return false;
-#endif
-}
-
 #if VISION_IF_UART
 bool extractFloatAfterToken(const String& line, const char* token, float& outVal) {
   String lowerLine = line;
@@ -716,10 +1124,6 @@ void parseVisionUartLine(const String& line) {
     matchedEvent = true;
   }
 
-  // TODO(17-keypoint parser): 別タブで確定した 17点キーポイント書式が入り次第、
-  // ここでキーポイント配列をパースして VMC-BornViewer- 向け JSON を生成し、
-  // sendUdpJson(...) で udpTargetIp:udpTargetPort (39540) へ送信する。
-
   unsigned long now = millis();
   if (matchedEvent && (uartLastLogMs == 0 || now - uartLastLogMs >= VISION_UART_LOG_INTERVAL_MS)) {
     uartLastLogMs = now;
@@ -749,9 +1153,7 @@ void pollVisionUart() {
     uartLastRxMs = millis();
 
     char ch = static_cast<char>(c);
-    if (ch == '\r') {
-      continue;
-    }
+    if (ch == '\r') continue;
     if (ch == '\n') {
       parseVisionUartLine(uartLineBuf);
       uartLineBuf = "";
@@ -772,6 +1174,7 @@ void setup() {
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
 
+  initPoseBuffers();
   loadConfig();
   initI2cBus();
 #if VISION_IF_UART
@@ -781,34 +1184,22 @@ void setup() {
   setupOTA();
   setupWebServer();
 
-  visionReady = waitForVisionReady(8000UL);
-  updateI2cScan();
-
-#if USE_SSCMA_LIBRARY
+  visionReady = waitForVisionReady(5000UL);
+  scan0x62 = visionReady;
   if (visionReady) {
-    tryInitSscma("boot", true);
+    setSscmaState(SSCMA_SEND_MODEL, "send_model");
   } else {
-    sscmaStage = "waiting_0x62";
+    setSscmaState(SSCMA_WAIT_I2C, "wait_i2c");
   }
-#endif
 
-  bool sscmaActive = (USE_SSCMA_LIBRARY && sscmaInitialized);
   String bootJson = String("{\"type\":\"boot\",\"ip\":\"") + WiFi.localIP().toString() +
                     "\",\"target_ip\":\"" + udpTargetIp.toString() +
                     "\",\"target_port\":" + String(udpTargetPort) +
                     ",\"poll_ms\":" + String(pollIntervalMs) +
                     ",\"i2c_0x62\":" + (visionReady ? "true" : "false") +
-                    ",\"sscma\":" + (sscmaActive ? "true" : "false") +
-                    ",\"sscma_stage\":\"" + sscmaStage + "\"" +
-                    ",\"sscma_last_err\":" + String(sscmaLastErr) +
-                    ",\"sscma_begin_elapsed_ms\":" + String(sscmaBeginElapsedMs) +
+                    ",\"sscma_state\":\"" + String(sscmaStateName(sscmaState)) + "\"" +
                     ",\"i2c_clock_hz\":" + String(i2cActiveClockHz) +
-#if VISION_IF_UART
-                    ",\"uart_enabled\":true,\"uart_rx_pin\":" + String(VISION_UART_RX_PIN) +
-                    ",\"uart_tx_pin\":" + String(VISION_UART_TX_PIN) +
-                    ",\"uart_baud\":" + String(VISION_UART_BAUD) +
-#endif
-                    "}";
+                    ",\"uart_enabled\":" + String(VISION_IF_UART ? "true" : "false") + "}";
   sendUdpJson(bootJson);
 }
 
@@ -828,6 +1219,8 @@ void loop() {
     }
   }
 
+  stepSscmaStateMachine();
+
   unsigned long now = millis();
   if (now - lastPollMs >= pollIntervalMs) {
     lastPollMs = now;
@@ -838,100 +1231,19 @@ void loop() {
       digitalWrite(LED_PIN, ledState ? HIGH : LOW);
     }
 
-    Wire.setClock(I2C_CLOCK_HZ);
-    Wire.setTimeOut(I2C_TIMEOUT_MS);
-
-    uint8_t i2cErr = probeError(VISION_I2C_ADDR);
-    lastI2cErr = i2cErr;
-    scan0x62 = (i2cErr == 0);
-    if (ENABLE_FULL_I2C_SCAN) {
-      scan0x28 = probeAddress(0x28);
-      scan0x79 = probeAddress(0x79);
-    }
-
-    bool ok = false;
     bool recovered = false;
-
-#if USE_SSCMA_LIBRARY
-    size_t boxesCount = 0;
-    size_t classesCount = 0;
-    size_t keypointsCount = 0;
-
-    if (i2cErr == 0) {
-      consecutiveI2cFailures = 0;
-      if (consecutiveI2cOkForSscma < 255) {
-        consecutiveI2cOkForSscma++;
-      }
-      if (!sscmaInitialized && consecutiveI2cOkForSscma >= SSCMA_RETRY_OK_STREAK) {
-        tryInitSscma(sscmaBeginAttempts == 0 ? "ok_streak" : "cooldown_retry", false);
-      }
-
-      if (sscmaInitialized) {
-        bool postBeginReady = (now - sscmaReadyAtMs >= SSCMA_POST_BEGIN_WAIT_MS);
-        bool backoffReady = (sscmaLastInvokeMs == 0) || (now - sscmaLastInvokeMs >= sscmaInvokeBackoffMs);
-
-        if (postBeginReady && backoffReady) {
-          sscmaInvokeAttempts++;
-          sscmaLastInvokeMs = now;
-          int invokeRet = AI.invoke(1, false, false);
-          if (invokeRet == CMD_OK) {
-            ok = true;
-            sscmaInvokeOkCount++;
-            consecutiveInvokeFailures = 0;
-            sscmaInvokeBackoffMs = SSCMA_INVOKE_MIN_COOLDOWN_MS;
-            sscmaLastResult = true;
-            sscmaLastErr = 0;
-            sscmaStage = "invoke_ok";
-            boxesCount = AI.boxes().size();
-            classesCount = AI.classes().size();
-            keypointsCount = AI.keypoints().size();
-          } else {
-            ok = false;
-            if (consecutiveInvokeFailures < 255) {
-              consecutiveInvokeFailures++;
-            }
-            if (sscmaInvokeBackoffMs < SSCMA_INVOKE_MAX_BACKOFF_MS) {
-              unsigned long nextBackoff = sscmaInvokeBackoffMs * 2UL;
-              sscmaInvokeBackoffMs = (nextBackoff > SSCMA_INVOKE_MAX_BACKOFF_MS) ? SSCMA_INVOKE_MAX_BACKOFF_MS : nextBackoff;
-            }
-            sscmaLastResult = false;
-            sscmaLastErr = invokeRet;
-            sscmaStage = "invoke_err";
-            if (consecutiveInvokeFailures >= SSCMA_INVOKE_RECOVERY_THRESHOLD) {
-              if (recoverI2cBus("invoke")) {
-                recovered = true;
-                consecutiveI2cOkForSscma = 0;
-              }
-              consecutiveInvokeFailures = 0;
-            }
-          }
-        } else {
-          // begin 後の安定待ちまたは invoke バックオフ中は I2C 疎通のみ維持
-          ok = true;
-        }
-      } else {
-        ok = true;
-      }
-    } else {
-      consecutiveI2cOkForSscma = 0;
-      if (consecutiveI2cFailures < 255) {
-        consecutiveI2cFailures++;
-      }
+    if (sscmaState == SSCMA_WAIT_I2C && !scan0x62) {
+      if (consecutiveI2cFailures < 255) consecutiveI2cFailures++;
       if (consecutiveI2cFailures >= I2C_FAIL_THRESHOLD) {
         if (recoverI2cBus("probe")) {
           recovered = true;
         }
         consecutiveI2cFailures = 0;
       }
-    }
-#else
-    ok = (i2cErr == 0);
-    if (i2cErr != 0) {
-      if (consecutiveI2cFailures < 255) {
-        consecutiveI2cFailures++;
-      }
+    } else if (lastI2cErr != 0) {
+      if (consecutiveI2cFailures < 255) consecutiveI2cFailures++;
       if (consecutiveI2cFailures >= I2C_FAIL_THRESHOLD) {
-        if (recoverI2cBus("probe")) {
+        if (recoverI2cBus("stream")) {
           recovered = true;
         }
         consecutiveI2cFailures = 0;
@@ -939,64 +1251,45 @@ void loop() {
     } else {
       consecutiveI2cFailures = 0;
     }
-#endif
 
+    bool sscmaActive = (sscmaState == SSCMA_STREAMING);
+    bool ok = scan0x62 && (lastI2cErr == 0);
     lastProbeOk = ok;
-
-    if (i2cErr != 0 || !ok) {
-      consecutiveOkCount = 0;
-      visionReady = false;
-    } else {
+    if (ok) {
       consecutiveOkCount++;
       visionReady = true;
+    } else {
+      consecutiveOkCount = 0;
+      visionReady = false;
     }
 
-    unsigned long uptimeMs = millis();
+    unsigned long uptimeMs = now;
     unsigned long sinceRecoveryMs = (recoveryCount > 0) ? (uptimeMs - lastI2cRecoveryMs) : 0;
-    bool sscmaActive = (USE_SSCMA_LIBRARY && sscmaInitialized);
 
     String json = "{\"type\":\"vision_probe\",\"seq\":" + String(frameSeq) +
-                  ",\"i2c_err\":" + String(i2cErr) +
+                  ",\"i2c_err\":" + String(lastI2cErr) +
                   ",\"ok\":" + (ok ? "true" : "false") +
                   ",\"ok_streak\":" + String(consecutiveOkCount) +
                   ",\"addr\":\"0x62\"" +
                   ",\"i2c_0x62\":" + (scan0x62 ? "true" : "false") +
                   ",\"sscma\":" + (sscmaActive ? "true" : "false") +
+                  ",\"sscma_state\":\"" + String(sscmaStateName(sscmaState)) + "\"" +
                   ",\"sscma_stage\":\"" + sscmaStage + "\"" +
                   ",\"sscma_last_err\":" + String(sscmaLastErr) +
-                  ",\"sscma_last_err_name\":\"" + String(sscmaErrName(sscmaLastErr)) + "\"" +
                   ",\"sscma_invoke_attempts\":" + String(sscmaInvokeAttempts) +
                   ",\"sscma_invoke_ok_count\":" + String(sscmaInvokeOkCount) +
-                  ",\"sscma_last_invoke_ms\":" + String(sscmaLastInvokeMs);
-
-#if USE_SSCMA_LIBRARY
-    if (sscmaActive) {
-      json += ",\"boxes\":" + String(boxesCount) +
-              ",\"classes\":" + String(classesCount) +
-              ",\"keypoints\":" + String(keypointsCount);
-    }
-#endif
-
-#if VISION_IF_UART
-    json += ",\"uart_rx_bytes\":" + String(uartRxBytes) +
-            ",\"uart_line_count\":" + String(uartLineCount) +
-            ",\"uart_invoke_pass_cnt\":" + String(uartInvokePassCount) +
-            ",\"uart_person_score\":" + (uartHasPersonScore ? String(uartLastPersonScore, 3) : String("null"));
-#endif
-
-    json += ",\"recovered\":" + String(recovered ? "true" : "false") +
-            ",\"recovery_cnt\":" + String(recoveryCount) +
-            ",\"recovery_trigger\":\"" + lastRecoveryTrigger + "\"" +
-            ",\"since_recovery_ms\":" + String(sinceRecoveryMs) +
-            ",\"uptime_ms\":" + String(uptimeMs) +
-            ",\"led\":" + (ledState ? "1" : "0");
-
-    if (ENABLE_FULL_I2C_SCAN) {
-      json += String(",\"scan\":{\"0x28\":") + (scan0x28 ? "true" : "false") +
-              ",\"0x62\":" + (scan0x62 ? "true" : "false") +
-              ",\"0x79\":" + (scan0x79 ? "true" : "false") + "}";
-    }
-    json += "}";
+                  ",\"sscma_perf\":[" + String(sscmaPerf[0]) + "," + String(sscmaPerf[1]) + "," + String(sscmaPerf[2]) + "]" +
+                  ",\"sscma_boxes\":" + String(sscmaLastBoxCount) +
+                  ",\"sscma_kpt_persons\":" + String(sscmaLastKptPersonCount) +
+                  ",\"sscma_valid_kpts\":" + String(sscmaLastValidKptCount) +
+                  ",\"sscma_person_score\":" + String(sscmaLastPersonScore) +
+                  ",\"pose_tx_cnt\":" + String(poseTxCount) +
+                  ",\"recovered\":" + (recovered ? "true" : "false") +
+                  ",\"recovery_cnt\":" + String(recoveryCount) +
+                  ",\"recovery_trigger\":\"" + lastRecoveryTrigger + "\"" +
+                  ",\"since_recovery_ms\":" + String(sinceRecoveryMs) +
+                  ",\"uptime_ms\":" + String(uptimeMs) +
+                  ",\"led\":" + (ledState ? "1" : "0") + "}";
 
     sendUdpJson(json);
   }
