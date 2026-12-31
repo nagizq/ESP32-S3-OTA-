@@ -46,15 +46,17 @@ constexpr uint8_t SSCMA_CMD_READ = 0x01;
 constexpr uint8_t SSCMA_CMD_WRITE = 0x02;
 constexpr uint8_t SSCMA_CMD_AVAILABLE = 0x03;
 constexpr size_t SSCMA_I2C_CHUNK_BYTES = 64;
-constexpr size_t SSCMA_I2C_READ_BUDGET_PER_LOOP = 256;
-constexpr size_t SSCMA_RX_LINE_MAX = 4096;
+constexpr size_t SSCMA_I2C_READ_BUDGET_PER_LOOP = 512;
+constexpr size_t SSCMA_RX_LINE_MAX = 6144;
 
-constexpr unsigned long SSCMA_I2C_POLL_MS = 15UL;
+constexpr unsigned long SSCMA_I2C_POLL_MS = 10UL;
 constexpr unsigned long SSCMA_CMD_TIMEOUT_MS = 2500UL;
-constexpr unsigned long SSCMA_STREAM_STALE_MS = 5000UL;
+constexpr unsigned long SSCMA_STREAM_STALE_MS = 8000UL;
 constexpr unsigned long SSCMA_BACKOFF_MS = 2000UL;
 constexpr unsigned long POSE_UDP_MIN_INTERVAL_MS = 33UL; // 最大 ~30Hz にレート制限
-constexpr int KPT_MIN_SCORE = 30;
+constexpr unsigned long POSE_STALE_MS = 2000UL;
+constexpr int KPT_COUNT_MIN_SCORE = 1; // valid_kpts 集計用 (score > 0)
+constexpr int KPT_BONE_MIN_SCORE = 20; // ボーン角度算出用
 constexpr unsigned long KPT_HOLD_MAX_MS = 400UL;
 
 // UART1 オプション設定 (VISION_IF_UART == 1 時のみ使用)
@@ -103,8 +105,10 @@ struct Keypoint2D {
   float cx;     // -1..+1 (center origin)
   float cy;     // -1..+1 (center origin, Y-up)
   int score;    // 0..100
-  bool valid;
+  bool valid;         // score >= KPT_COUNT_MIN_SCORE (集計・出力用)
+  bool boneValid;     // score >= KPT_BONE_MIN_SCORE またはキャッシュ有効 (ボーン算出用)
   unsigned long lastValidMs;
+  unsigned long lastBoneValidMs;
 };
 
 struct BoneRot {
@@ -144,6 +148,8 @@ SscmaState sscmaState = SSCMA_WAIT_I2C;
 unsigned long sscmaStateChangedMs = 0;
 unsigned long sscmaLastI2cPollMs = 0;
 unsigned long sscmaLastEventMs = 0;
+unsigned long sscmaLastRxByteMs = 0;
+unsigned long sscmaLastValidPoseMs = 0;
 unsigned long sscmaBeginAttempts = 0;
 bool sscmaLastResult = false;
 int sscmaLastErr = 0;
@@ -153,6 +159,7 @@ unsigned long sscmaInvokeAttempts = 0;
 unsigned long sscmaInvokeOkCount = 0;
 unsigned long sscmaLastInvokeMs = 0;
 unsigned long sscmaJsonErrCount = 0;
+unsigned long sscmaTruncErrCount = 0;
 unsigned long sscmaEmptyKptCount = 0;
 unsigned long poseTxCount = 0;
 unsigned long lastPoseTxMs = 0;
@@ -163,8 +170,12 @@ int sscmaPerf[3] = {0, 0, 0};
 int sscmaRes[2] = {240, 240};
 int sscmaLastBoxCount = 0;
 int sscmaLastKptPersonCount = 0;
+int sscmaRawKptCount = 0;
 int sscmaLastValidKptCount = 0;
+int sscmaBoneKptCount = 0;
+int sscmaKptScoreMax = 0;
 int sscmaLastPersonScore = 0;
+String sscmaKptReason = "init";
 
 Keypoint2D kpts[17];
 BoneRot bones[11];
@@ -403,9 +414,8 @@ void sendUdpJson(const String& json, bool recordRing = true) {
 // 17点 COCO キーポイント正規化・ボーン回転算出・UDP 送信
 // ============================================================================
 void initPoseBuffers() {
-  unsigned long now = millis();
   for (int i = 0; i < 17; i++) {
-    kpts[i] = {120.0f, 120.0f, 0.5f, 0.5f, 0.0f, 0.0f, 0, false, now};
+    kpts[i] = {120.0f, 120.0f, 0.5f, 0.5f, 0.0f, 0.0f, 0, false, false, 0, 0};
   }
   const char* names[11] = {
     "Hips", "Spine", "Head",
@@ -444,15 +454,15 @@ void setBoneFromVector(int idx, const char* name, float dx, float dy, float refD
 
 void computeBonesFromKeypoints() {
   // 0:Hips (11->12 tilt)
-  if (kpts[11].valid && kpts[12].valid) {
+  if (kpts[11].boneValid && kpts[12].boneValid) {
     setBoneFromVector(0, "Hips", kpts[12].cx - kpts[11].cx, kpts[12].cy - kpts[11].cy, 0.0f, true);
   } else {
     setBoneFromVector(0, "Hips", 0, 0, 0, false);
   }
 
   // 1:Spine (hip center -> shoulder center, vertical ref = +90deg in Y-up)
-  bool hasHipMid = kpts[11].valid && kpts[12].valid;
-  bool hasShMid = kpts[5].valid && kpts[6].valid;
+  bool hasHipMid = kpts[11].boneValid && kpts[12].boneValid;
+  bool hasShMid = kpts[5].boneValid && kpts[6].boneValid;
   float hipCx = hasHipMid ? (kpts[11].cx + kpts[12].cx) * 0.5f : 0.0f;
   float hipCy = hasHipMid ? (kpts[11].cy + kpts[12].cy) * 0.5f : 0.0f;
   float shCx = hasShMid ? (kpts[5].cx + kpts[6].cx) * 0.5f : 0.0f;
@@ -460,26 +470,26 @@ void computeBonesFromKeypoints() {
   setBoneFromVector(1, "Spine", shCx - hipCx, shCy - hipCy, 90.0f, hasHipMid && hasShMid);
 
   // 2:Head (shoulder center -> nose(0))
-  setBoneFromVector(2, "Head", kpts[0].cx - shCx, kpts[0].cy - shCy, 90.0f, hasShMid && kpts[0].valid);
+  setBoneFromVector(2, "Head", kpts[0].cx - shCx, kpts[0].cy - shCy, 90.0f, hasShMid && kpts[0].boneValid);
 
   // 3,4: LeftUpperArm (5->7), LeftLowerArm (7->9)
-  setBoneFromVector(3, "LeftUpperArm", kpts[7].cx - kpts[5].cx, kpts[7].cy - kpts[5].cy, -90.0f, kpts[5].valid && kpts[7].valid);
-  setBoneFromVector(4, "LeftLowerArm", kpts[9].cx - kpts[7].cx, kpts[9].cy - kpts[7].cy, -90.0f, kpts[7].valid && kpts[9].valid);
+  setBoneFromVector(3, "LeftUpperArm", kpts[7].cx - kpts[5].cx, kpts[7].cy - kpts[5].cy, -90.0f, kpts[5].boneValid && kpts[7].boneValid);
+  setBoneFromVector(4, "LeftLowerArm", kpts[9].cx - kpts[7].cx, kpts[9].cy - kpts[7].cy, -90.0f, kpts[7].boneValid && kpts[9].boneValid);
 
   // 5,6: RightUpperArm (6->8), RightLowerArm (8->10)
-  setBoneFromVector(5, "RightUpperArm", kpts[8].cx - kpts[6].cx, kpts[8].cy - kpts[6].cy, -90.0f, kpts[6].valid && kpts[8].valid);
-  setBoneFromVector(6, "RightLowerArm", kpts[10].cx - kpts[8].cx, kpts[10].cy - kpts[8].cy, -90.0f, kpts[8].valid && kpts[10].valid);
+  setBoneFromVector(5, "RightUpperArm", kpts[8].cx - kpts[6].cx, kpts[8].cy - kpts[6].cy, -90.0f, kpts[6].boneValid && kpts[8].boneValid);
+  setBoneFromVector(6, "RightLowerArm", kpts[10].cx - kpts[8].cx, kpts[10].cy - kpts[8].cy, -90.0f, kpts[8].boneValid && kpts[10].boneValid);
 
   // 7,8: LeftUpperLeg (11->13), LeftLowerLeg (13->15)
-  setBoneFromVector(7, "LeftUpperLeg", kpts[13].cx - kpts[11].cx, kpts[13].cy - kpts[11].cy, -90.0f, kpts[11].valid && kpts[13].valid);
-  setBoneFromVector(8, "LeftLowerLeg", kpts[15].cx - kpts[13].cx, kpts[15].cy - kpts[13].cy, -90.0f, kpts[13].valid && kpts[15].valid);
+  setBoneFromVector(7, "LeftUpperLeg", kpts[13].cx - kpts[11].cx, kpts[13].cy - kpts[11].cy, -90.0f, kpts[11].boneValid && kpts[13].boneValid);
+  setBoneFromVector(8, "LeftLowerLeg", kpts[15].cx - kpts[13].cx, kpts[15].cy - kpts[13].cy, -90.0f, kpts[13].boneValid && kpts[15].boneValid);
 
   // 9,10: RightUpperLeg (12->14), RightLowerLeg (14->16)
-  setBoneFromVector(9, "RightUpperLeg", kpts[14].cx - kpts[12].cx, kpts[14].cy - kpts[12].cy, -90.0f, kpts[12].valid && kpts[14].valid);
-  setBoneFromVector(10, "RightLowerLeg", kpts[16].cx - kpts[14].cx, kpts[16].cy - kpts[14].cy, -90.0f, kpts[14].valid && kpts[16].valid);
+  setBoneFromVector(9, "RightUpperLeg", kpts[14].cx - kpts[12].cx, kpts[14].cy - kpts[12].cy, -90.0f, kpts[12].boneValid && kpts[14].boneValid);
+  setBoneFromVector(10, "RightLowerLeg", kpts[16].cx - kpts[14].cx, kpts[16].cy - kpts[14].cy, -90.0f, kpts[14].boneValid && kpts[16].boneValid);
 }
 
-void sendPoseUdpFrame(int validCount) {
+void sendPoseUdpFrame(int validCount, int boneCount, bool poseOk) {
   unsigned long now = millis();
   if (now - lastPoseTxMs < POSE_UDP_MIN_INTERVAL_MS) {
     return;
@@ -487,16 +497,19 @@ void sendPoseUdpFrame(int validCount) {
   lastPoseTxMs = now;
   poseTxCount++;
 
-  bool hipsValid = kpts[11].valid && kpts[12].valid;
+  bool hipsValid = kpts[11].boneValid && kpts[12].boneValid;
   float hipsCx = hipsValid ? (kpts[11].cx + kpts[12].cx) * 0.5f : 0.0f;
   float hipsCy = hipsValid ? (kpts[11].cy + kpts[12].cy) * 0.5f : 0.0f;
 
   String json;
-  json.reserve(1280);
+  json.reserve(1360);
   json = "{\"type\":\"pose_frame\",\"seq\":" + String(poseTxCount) +
          ",\"ts_ms\":" + String(now) +
-         ",\"ok\":" + String(validCount > 0 ? "true" : "false") +
+         ",\"ok\":" + String(poseOk ? "true" : "false") +
+         ",\"raw_kpts\":" + String(sscmaRawKptCount) +
          ",\"valid_kpts\":" + String(validCount) +
+         ",\"bone_kpts\":" + String(boneCount) +
+         ",\"kpt_score_max\":" + String(sscmaKptScoreMax) +
          ",\"score\":" + String(sscmaLastPersonScore) +
          ",\"perf\":[" + String(sscmaPerf[0]) + "," + String(sscmaPerf[1]) + "," + String(sscmaPerf[2]) + "]" +
          ",\"res\":[" + String(sscmaRes[0]) + "," + String(sscmaRes[1]) + "]" +
@@ -532,6 +545,7 @@ void handleSscmaJsonLine(const String& line) {
   DeserializationError err = deserializeJson(doc, line);
   if (err) {
     sscmaJsonErrCount++;
+    sscmaKptReason = "json_err";
     return;
   }
 
@@ -600,28 +614,29 @@ void handleSscmaJsonLine(const String& line) {
       if (rh > 0) sscmaRes[1] = rh;
     }
 
+    // boxes は空の場合もあるため必須にしない（存在する場合は最大 score の人物インデックスを選択）
     JsonArray boxes = data["boxes"].as<JsonArray>();
     sscmaLastBoxCount = boxes.isNull() ? 0 : static_cast<int>(boxes.size());
 
     int bestIdx = 0;
-    int bestScore = -1;
+    int bestBoxScore = -1;
     if (!boxes.isNull()) {
       for (int i = 0; i < static_cast<int>(boxes.size()); i++) {
         JsonArray b = boxes[i].as<JsonArray>();
         int sc = (!b.isNull() && b.size() >= 5) ? (b[4] | 0) : 0;
-        if (sc > bestScore) {
-          bestScore = sc;
+        if (sc > bestBoxScore) {
+          bestBoxScore = sc;
           bestIdx = i;
         }
       }
     }
-    sscmaLastPersonScore = (bestScore >= 0) ? bestScore : 0;
 
     JsonArray allKpts = data["keypoints"].as<JsonArray>();
     sscmaLastKptPersonCount = allKpts.isNull() ? 0 : static_cast<int>(allKpts.size());
     if (allKpts.isNull() || allKpts.size() == 0) {
       sscmaEmptyKptCount++;
-      sscmaLastValidKptCount = 0;
+      sscmaKptReason = "empty_kpts";
+      // 直前の有効キャッシュは保持し、0クリアしない
       return;
     }
 
@@ -631,7 +646,7 @@ void handleSscmaJsonLine(const String& line) {
     JsonArray personKpts = allKpts[bestIdx].as<JsonArray>();
     if (personKpts.isNull() || personKpts.size() == 0) {
       sscmaEmptyKptCount++;
-      sscmaLastValidKptCount = 0;
+      sscmaKptReason = "empty_person_kpts";
       return;
     }
 
@@ -639,54 +654,104 @@ void handleSscmaJsonLine(const String& line) {
     float resW = static_cast<float>(sscmaRes[0]);
     float resH = static_cast<float>(sscmaRes[1]);
     bool seen[17] = {false};
+    int seenBestScore[17];
+    for (int i = 0; i < 17; i++) seenBestScore[i] = -1;
 
+    int rawCnt = 0;
+    int maxKptScore = 0;
+
+    // 3重配列 data.keypoints[person_idx][kpt_idx] = [x, y, score, kpt_id] を安全に走査
     for (size_t i = 0; i < personKpts.size(); i++) {
       JsonArray kp = personKpts[i].as<JsonArray>();
-      if (kp.isNull() || kp.size() < 4) continue;
-      int id = kp[3] | -1;
+      if (kp.isNull() || kp.size() < 3) continue;
+
+      int id = (kp.size() >= 4) ? (kp[3] | static_cast<int>(i)) : static_cast<int>(i);
       if (id < 0 || id >= 17) continue;
 
       float rawX = kp[0] | 0.0f;
       float rawY = kp[1] | 0.0f;
       int sc = kp[2] | 0;
+      if (sc < 0) sc = 0;
+      if (sc > 100) sc = 100;
 
       if (rawX < 0.0f) rawX = 0.0f;
       if (rawX > resW) rawX = resW;
       if (rawY < 0.0f) rawY = 0.0f;
       if (rawY > resH) rawY = resH;
 
-      seen[id] = true;
-      if (sc >= KPT_MIN_SCORE) {
+      if (!seen[id]) {
+        rawCnt++;
+        seen[id] = true;
+      }
+      // 重複 id がある場合は高い score の点を優先採用
+      if (sc < seenBestScore[id]) {
+        continue;
+      }
+      seenBestScore[id] = sc;
+      if (sc > maxKptScore) maxKptScore = sc;
+
+      kpts[id].score = sc;
+      if (sc >= KPT_COUNT_MIN_SCORE) {
         kpts[id].x = rawX;
         kpts[id].y = rawY;
         kpts[id].nx = rawX / resW;
         kpts[id].ny = rawY / resH;
         kpts[id].cx = (rawX - resW * 0.5f) / (resW * 0.5f);
         kpts[id].cy = (resH * 0.5f - rawY) / (resH * 0.5f);
-        kpts[id].score = sc;
         kpts[id].valid = true;
         kpts[id].lastValidMs = now;
-      } else {
-        // 低 score 時は短時間のみ直前値を保持、超過時は無効化
-        if (now - kpts[id].lastValidMs > KPT_HOLD_MAX_MS) {
-          kpts[id].valid = false;
-          kpts[id].score = sc;
-        }
+      } else if (now - kpts[id].lastValidMs > KPT_HOLD_MAX_MS) {
+        kpts[id].valid = false;
+      }
+
+      if (sc >= KPT_BONE_MIN_SCORE) {
+        kpts[id].boneValid = true;
+        kpts[id].lastBoneValidMs = now;
+      } else if (now - kpts[id].lastBoneValidMs > KPT_HOLD_MAX_MS) {
+        kpts[id].boneValid = false;
       }
     }
 
     int validCnt = 0;
+    int boneCnt = 0;
     for (int id = 0; id < 17; id++) {
-      if (!seen[id] && (now - kpts[id].lastValidMs > KPT_HOLD_MAX_MS)) {
-        kpts[id].valid = false;
-        kpts[id].score = 0;
+      if (!seen[id]) {
+        if (now - kpts[id].lastValidMs > KPT_HOLD_MAX_MS) {
+          kpts[id].valid = false;
+          kpts[id].score = 0;
+        }
+        if (now - kpts[id].lastBoneValidMs > KPT_HOLD_MAX_MS) {
+          kpts[id].boneValid = false;
+        }
       }
       if (kpts[id].valid) validCnt++;
+      if (kpts[id].boneValid) boneCnt++;
     }
+
+    sscmaRawKptCount = rawCnt;
     sscmaLastValidKptCount = validCnt;
+    sscmaBoneKptCount = boneCnt;
+    sscmaKptScoreMax = maxKptScore;
+    sscmaLastPersonScore = (bestBoxScore >= 0) ? bestBoxScore : maxKptScore;
+
+    bool hasMajorJoints = (kpts[5].valid && kpts[6].valid) ||
+                          (kpts[11].valid && kpts[12].valid) ||
+                          kpts[0].valid;
+    bool poseOk = (validCnt > 0) && hasMajorJoints;
+
+    if (validCnt == 0) {
+      sscmaKptReason = "all_zero_score";
+    } else if (!hasMajorJoints) {
+      sscmaKptReason = "no_major_joints";
+    } else if (boneCnt == 0) {
+      sscmaKptReason = "low_bone_score";
+    } else {
+      sscmaKptReason = "ok";
+      sscmaLastValidPoseMs = now;
+    }
 
     computeBonesFromKeypoints();
-    sendPoseUdpFrame(validCnt);
+    sendPoseUdpFrame(validCnt, boneCnt, poseOk);
   }
 }
 
@@ -695,6 +760,7 @@ void pumpSscmaI2cInput() {
   if (avail <= 0) {
     return;
   }
+  sscmaLastRxByteMs = millis();
 
   size_t toRead = static_cast<size_t>(avail);
   if (toRead > SSCMA_I2C_READ_BUDGET_PER_LOOP) {
@@ -719,7 +785,8 @@ void pumpSscmaI2cInput() {
       } else if (sscmaRxBuf.length() < SSCMA_RX_LINE_MAX) {
         sscmaRxBuf += ch;
       } else {
-        sscmaJsonErrCount++;
+        sscmaTruncErrCount++;
+        sscmaKptReason = "trunc_err";
         sscmaRxBuf = "";
       }
     }
@@ -771,6 +838,7 @@ void stepSscmaStateMachine() {
     case SSCMA_SEND_INVOKE: {
       if (sscmaI2cWriteCmd("AT+INVOKE=-1,0,1\r\n")) {
         sscmaLastEventMs = now;
+        sscmaLastRxByteMs = now;
         setSscmaState(SSCMA_STREAMING, "streaming");
       } else {
         sscmaLastResult = false;
@@ -782,7 +850,8 @@ void stepSscmaStateMachine() {
 
     case SSCMA_STREAMING: {
       pumpSscmaI2cInput();
-      if (now - sscmaLastEventMs >= SSCMA_STREAM_STALE_MS) {
+      if ((now - sscmaLastEventMs >= SSCMA_STREAM_STALE_MS) &&
+          (now - sscmaLastRxByteMs >= SSCMA_STREAM_STALE_MS)) {
         sscmaLastResult = false;
         sscmaLastErr = CMD_ETIMEDOUT;
         setSscmaState(SSCMA_BACKOFF, "stream_stale");
@@ -845,11 +914,18 @@ String buildStatusJson() {
   json += ",\"sscma_invoke_ok_count\":" + String(sscmaInvokeOkCount);
   json += ",\"sscma_last_invoke_ms\":" + String(sscmaLastInvokeMs);
   json += ",\"sscma_perf\":[" + String(sscmaPerf[0]) + "," + String(sscmaPerf[1]) + "," + String(sscmaPerf[2]) + "]";
+  bool kptStale = (sscmaLastValidPoseMs == 0) || (uptimeMs - sscmaLastValidPoseMs > POSE_STALE_MS) || !sscmaActive;
   json += ",\"sscma_boxes\":" + String(sscmaLastBoxCount);
   json += ",\"sscma_kpt_persons\":" + String(sscmaLastKptPersonCount);
+  json += ",\"kpt_raw_cnt\":" + String(sscmaRawKptCount);
   json += ",\"sscma_valid_kpts\":" + String(sscmaLastValidKptCount);
+  json += ",\"kpt_bone_cnt\":" + String(sscmaBoneKptCount);
+  json += ",\"kpt_score_max\":" + String(sscmaKptScoreMax);
   json += ",\"sscma_person_score\":" + String(sscmaLastPersonScore);
+  json += ",\"kpt_reason\":\"" + sscmaKptReason + "\"";
+  json += ",\"kpt_stale\":" + String(kptStale ? "true" : "false");
   json += ",\"sscma_json_err\":" + String(sscmaJsonErrCount);
+  json += ",\"sscma_trunc_err\":" + String(sscmaTruncErrCount);
   json += ",\"sscma_empty_kpts\":" + String(sscmaEmptyKptCount);
   json += ",\"pose_tx_cnt\":" + String(poseTxCount);
   json += ",\"i2c_clock_hz\":" + String(i2cActiveClockHz);
@@ -1266,6 +1342,7 @@ void loop() {
     unsigned long uptimeMs = now;
     unsigned long sinceRecoveryMs = (recoveryCount > 0) ? (uptimeMs - lastI2cRecoveryMs) : 0;
 
+    bool kptStale = (sscmaLastValidPoseMs == 0) || (uptimeMs - sscmaLastValidPoseMs > POSE_STALE_MS) || !sscmaActive;
     String json = "{\"type\":\"vision_probe\",\"seq\":" + String(frameSeq) +
                   ",\"i2c_err\":" + String(lastI2cErr) +
                   ",\"ok\":" + (ok ? "true" : "false") +
@@ -1281,8 +1358,15 @@ void loop() {
                   ",\"sscma_perf\":[" + String(sscmaPerf[0]) + "," + String(sscmaPerf[1]) + "," + String(sscmaPerf[2]) + "]" +
                   ",\"sscma_boxes\":" + String(sscmaLastBoxCount) +
                   ",\"sscma_kpt_persons\":" + String(sscmaLastKptPersonCount) +
+                  ",\"kpt_raw_cnt\":" + String(sscmaRawKptCount) +
                   ",\"sscma_valid_kpts\":" + String(sscmaLastValidKptCount) +
+                  ",\"kpt_bone_cnt\":" + String(sscmaBoneKptCount) +
+                  ",\"kpt_score_max\":" + String(sscmaKptScoreMax) +
                   ",\"sscma_person_score\":" + String(sscmaLastPersonScore) +
+                  ",\"kpt_reason\":\"" + sscmaKptReason + "\"" +
+                  ",\"kpt_stale\":" + String(kptStale ? "true" : "false") +
+                  ",\"sscma_json_err\":" + String(sscmaJsonErrCount) +
+                  ",\"sscma_trunc_err\":" + String(sscmaTruncErrCount) +
                   ",\"pose_tx_cnt\":" + String(poseTxCount) +
                   ",\"recovered\":" + (recovered ? "true" : "false") +
                   ",\"recovery_cnt\":" + String(recoveryCount) +
