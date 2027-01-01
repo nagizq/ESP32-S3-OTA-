@@ -596,7 +596,9 @@ void handleSscmaJsonLine(const String& line) {
     sscmaLastErr = 0;
     sscmaLastResult = true;
     sscmaInvokeOkCount++;
-    sscmaStage = "streaming_ok";
+    if (sscmaState == SSCMA_STREAMING) {
+      sscmaStage = "streaming_ok";
+    }
 
     JsonObject data = doc["data"].as<JsonObject>();
     JsonArray perf = data["perf"].as<JsonArray>();
@@ -640,13 +642,48 @@ void handleSscmaJsonLine(const String& line) {
       return;
     }
 
+    // boxes が空で複数人いる場合は keypoints[i][0][4] (内蔵 box score) から最大スコアの人物を選択
+    if (bestBoxScore < 0 && allKpts.size() > 1) {
+      for (int i = 0; i < static_cast<int>(allKpts.size()); i++) {
+        JsonArray entry = allKpts[i].as<JsonArray>();
+        if (!entry.isNull() && entry.size() >= 2 && entry[0].is<JsonArray>() && entry[1].is<JsonArray>()) {
+          JsonArray kbox = entry[0].as<JsonArray>();
+          int sc = (!kbox.isNull() && kbox.size() >= 5) ? (kbox[4] | 0) : 0;
+          if (sc > bestBoxScore) {
+            bestBoxScore = sc;
+            bestIdx = i;
+          }
+        }
+      }
+    }
+
     if (bestIdx >= static_cast<int>(allKpts.size())) {
       bestIdx = 0;
     }
-    JsonArray personKpts = allKpts[bestIdx].as<JsonArray>();
-    if (personKpts.isNull() || personKpts.size() == 0) {
+    JsonArray personEntry = allKpts[bestIdx].as<JsonArray>();
+    if (personEntry.isNull() || personEntry.size() == 0) {
       sscmaEmptyKptCount++;
       sscmaKptReason = "empty_person_kpts";
+      return;
+    }
+
+    // SSCMA Pose 標準形式: keypoints[i] = [ box[6], points[[x,y,score,id], ...] ]
+    // フラット形式フォールバック: keypoints[i] = [ [x,y,score,id], ... ]
+    JsonArray pointsArr;
+    bool isBoxPointsPair = (personEntry.size() >= 2 && personEntry[1].is<JsonArray>());
+    if (isBoxPointsPair) {
+      JsonArray kptBox = personEntry[0].as<JsonArray>();
+      if (!kptBox.isNull() && kptBox.size() >= 5 && bestBoxScore < 0) {
+        bestBoxScore = kptBox[4] | 0;
+      }
+      pointsArr = personEntry[1].as<JsonArray>();
+    } else {
+      pointsArr = personEntry;
+    }
+
+    if (pointsArr.isNull() || pointsArr.size() == 0) {
+      sscmaEmptyKptCount++;
+      sscmaKptReason = "empty_points";
       return;
     }
 
@@ -660,9 +697,8 @@ void handleSscmaJsonLine(const String& line) {
     int rawCnt = 0;
     int maxKptScore = 0;
 
-    // 3重配列 data.keypoints[person_idx][kpt_idx] = [x, y, score, kpt_id] を安全に走査
-    for (size_t i = 0; i < personKpts.size(); i++) {
-      JsonArray kp = personKpts[i].as<JsonArray>();
+    for (size_t i = 0; i < pointsArr.size(); i++) {
+      JsonArray kp = pointsArr[i].as<JsonArray>();
       if (kp.isNull() || kp.size() < 3) continue;
 
       int id = (kp.size() >= 4) ? (kp[3] | static_cast<int>(i)) : static_cast<int>(i);
@@ -683,7 +719,6 @@ void handleSscmaJsonLine(const String& line) {
         rawCnt++;
         seen[id] = true;
       }
-      // 重複 id がある場合は高い score の点を優先採用
       if (sc < seenBestScore[id]) {
         continue;
       }
@@ -739,7 +774,9 @@ void handleSscmaJsonLine(const String& line) {
                           kpts[0].valid;
     bool poseOk = (validCnt > 0) && hasMajorJoints;
 
-    if (validCnt == 0) {
+    if (rawCnt == 0) {
+      sscmaKptReason = "parse_miss";
+    } else if (validCnt == 0) {
       sscmaKptReason = "all_zero_score";
     } else if (!hasMajorJoints) {
       sscmaKptReason = "no_major_joints";
@@ -748,6 +785,22 @@ void handleSscmaJsonLine(const String& line) {
     } else {
       sscmaKptReason = "ok";
       sscmaLastValidPoseMs = now;
+    }
+
+    static unsigned long lastKptDebugLogMs = 0;
+    if ((validCnt == 0 || rawCnt <= 1) && (lastKptDebugLogMs == 0 || now - lastKptDebugLogMs >= 5000UL)) {
+      lastKptDebugLogMs = now;
+      String firstElem = "";
+      String lastElem = "";
+      serializeJson(pointsArr[0], firstElem);
+      serializeJson(pointsArr[pointsArr.size() - 1], lastElem);
+      String dbgJson = "{\"type\":\"kpt_debug\",\"pair\":" + String(isBoxPointsPair ? "true" : "false") +
+                       ",\"pts_len\":" + String(pointsArr.size()) +
+                       ",\"raw_cnt\":" + String(rawCnt) +
+                       ",\"score_max\":" + String(maxKptScore) +
+                       ",\"first\":" + (firstElem.length() ? firstElem : String("null")) +
+                       ",\"last\":" + (lastElem.length() ? lastElem : String("null")) + "}";
+      pushLog(dbgJson);
     }
 
     computeBonesFromKeypoints();
@@ -850,8 +903,9 @@ void stepSscmaStateMachine() {
 
     case SSCMA_STREAMING: {
       pumpSscmaI2cInput();
-      if ((now - sscmaLastEventMs >= SSCMA_STREAM_STALE_MS) &&
-          (now - sscmaLastRxByteMs >= SSCMA_STREAM_STALE_MS)) {
+      unsigned long checkNow = millis();
+      if ((checkNow >= sscmaLastEventMs && checkNow - sscmaLastEventMs >= SSCMA_STREAM_STALE_MS) &&
+          (checkNow >= sscmaLastRxByteMs && checkNow - sscmaLastRxByteMs >= SSCMA_STREAM_STALE_MS)) {
         sscmaLastResult = false;
         sscmaLastErr = CMD_ETIMEDOUT;
         setSscmaState(SSCMA_BACKOFF, "stream_stale");
