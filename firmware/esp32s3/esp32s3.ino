@@ -982,6 +982,7 @@ String buildStatusJson() {
   json += ",\"sscma_trunc_err\":" + String(sscmaTruncErrCount);
   json += ",\"sscma_empty_kpts\":" + String(sscmaEmptyKptCount);
   json += ",\"pose_tx_cnt\":" + String(poseTxCount);
+  json += ",\"i2c_hz\":" + String(i2cActiveClockHz);
   json += ",\"i2c_clock_hz\":" + String(i2cActiveClockHz);
   json += ",\"recovery_cnt\":" + String(recoveryCount);
   json += ",\"recovery_trigger\":\"" + lastRecoveryTrigger + "\"";
@@ -1396,8 +1397,10 @@ void loop() {
     unsigned long uptimeMs = now;
     unsigned long sinceRecoveryMs = (recoveryCount > 0) ? (uptimeMs - lastI2cRecoveryMs) : 0;
 
+    i2cActiveClockHz = Wire.getClock();
     bool kptStale = (sscmaLastValidPoseMs == 0) || (uptimeMs - sscmaLastValidPoseMs > POSE_STALE_MS) || !sscmaActive;
     String json = "{\"type\":\"vision_probe\",\"seq\":" + String(frameSeq) +
+                  ",\"i2c_hz\":" + String(i2cActiveClockHz) +
                   ",\"i2c_err\":" + String(lastI2cErr) +
                   ",\"ok\":" + (ok ? "true" : "false") +
                   ",\"ok_streak\":" + String(consecutiveOkCount) +
